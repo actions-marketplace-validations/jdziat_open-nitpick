@@ -2,7 +2,6 @@ package evals
 
 import (
 	"bytes"
-	"context"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -16,7 +15,7 @@ import (
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 	"gopkg.in/yaml.v3"
 
-	"github.com/jdziat/open-nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/llm"
 )
 
 // EnvPrices names a price file to use instead of the shipped one, for an
@@ -98,29 +97,9 @@ type TokenUsage struct {
 	// without saying which.
 	Unreported int
 
-	// Failed is how many calls returned an error, and it is a stated BLIND SPOT
-	// rather than a term in Complete below.
-	//
-	// It is one of two, and the other leaves no trace at all: MeterClient wraps
-	// the client OUTSIDE llms.NewResilientClient, so a request that failed twice
-	// and succeeded on the third attempt is one entry here with one attempt's
-	// tokens, and is not counted in Failed either. Metering the inner client
-	// instead would mean rebuilding the resilience wrapper with retry settings
-	// this package cannot read back out of it, which would measure a retry
-	// policy production does not use, a worse error than the one it fixes.
-	// Both blind spots run the same way: every amount is a LOWER bound, which is
-	// the direction that cannot flatter a model into being the default. Stated
-	// in CostReadingLegend so a reader sees it, since neither is countable.
-	//
-	// A failed call may still have been billed, a provider that generates a
-	// response and then fails to deliver it charges for the generation, and
-	// that charge is not visible from here at all. It is not used to discard the
-	// run because failure here does not imply the run failed: in
-	// StructuredAuto, a provider that rejects json_schema produces a capability
-	// error and the client retries in JSON mode, so voiding the cost on a failed
-	// call would silently drop every model without schema support out of the
-	// table entirely. Reported, so the reader can see that this row's cost is a
-	// lower bound.
+	// Failed counts failed provider attempts, including retries. A failed
+	// attempt without usage may still have been billed; priced totals remain
+	// lower bounds even when all successful attempts reported usage.
 	Failed int
 }
 
@@ -226,8 +205,9 @@ func (u *TokenUsage) observe(resp *llms.Response, err error) {
 // Meter accumulates reported usage across every model call made through one
 // client.
 type Meter struct {
-	mu    sync.Mutex
-	usage TokenUsage
+	mu      sync.Mutex
+	usage   TokenUsage
+	records []llm.CallRecord
 }
 
 // Usage returns what has been metered so far.
@@ -244,51 +224,43 @@ func (m *Meter) Usage() TokenUsage {
 	}
 }
 
-// meteredLLM records the usage of every response that passes through it.
-//
-// It wraps a client at the same seam recordingLLM does, OUTSIDE the SDK's
-// resilience wrapper, so a request that was retried contributes the usage of
-// the attempt that succeeded.
-type meteredLLM struct {
-	inner llms.LLM
-	meter *Meter
+// Records returns the provider attempts behind this meter without request or
+// response bodies. Callers can reconcile roles and missing usage independently.
+func (m *Meter) Records() []llm.CallRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]llm.CallRecord{}, m.records...)
 }
-
-func (m *meteredLLM) GenerateContent(ctx context.Context, msgs []llms.Message, opts ...llms.CallOption) (*llms.Response, error) {
-	resp, err := m.inner.GenerateContent(ctx, msgs, opts...)
-
-	m.meter.mu.Lock()
-	m.meter.usage.observe(resp, err)
-	m.meter.mu.Unlock()
-
-	return resp, err
-}
-
-func (m *meteredLLM) Stream(ctx context.Context, msgs []llms.Message, opts ...llms.CallOption) (<-chan llms.StreamChunk, error) {
-	// Nothing in the review path streams. Metering a stream means reading the
-	// final chunk's usage, and a wrapper that silently passed the stream
-	// through would report a streamed run as costing nothing.
-	return m.inner.Stream(ctx, msgs, opts...)
-}
-
-func (m *meteredLLM) Provider() llms.Provider { return m.inner.Provider() }
-func (m *meteredLLM) Model() string           { return m.inner.Model() }
 
 // MeterClient installs usage metering on a client and returns the meter that
-// accumulates it, replacing the client's LLM in place.
+// accumulates it, including attempts inside the client's retry loop.
 //
 // Call it before the client is used: a meter attached to a client that is
 // already answering requests would race with them and miss whatever it missed.
 func MeterClient(c *llm.Client) *Meter {
 	m := &Meter{}
-	c.LLM = &meteredLLM{inner: c.LLM, meter: m}
+	c.ObserveCalls(func(record llm.CallRecord) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.records = append(m.records, record)
+		if record.Failed {
+			m.usage.Failed++
+		}
+		if record.Usage == nil {
+			if !record.Failed {
+				m.usage.Unreported++
+			}
+			return
+		}
+		m.usage.observe(&llms.Response{Usage: *record.Usage}, nil)
+	})
 	return m
 }
 
 // MeterJudge installs metering on the judge's client.
 //
 // The judge is metered separately and never folded into a contender's cost. It
-// is a MEASUREMENT expense: nobody running open-nitpick pays for a judge, so
+// is a MEASUREMENT expense: nobody running nitpick pays for a judge, so
 // adding its tokens to a review's would overstate what the tool costs by
 // whatever the judge happens to charge, currently more than the input rate of
 // more than half the battery.
@@ -363,7 +335,7 @@ type Tier struct {
 // the previous table was a correct copy of it, and that block is one endpoint's
 // price. OpenRouter serves 15 of the 20 battery models from between
 // 5 and 34 endpoints, spanning 22x on openai/gpt-5.6-luna and 3.9x on
-// z-ai/glm-5.2, and open-nitpick pins no provider, so which one served a request
+// z-ai/glm-5.2, and nitpick pins no provider, so which one served a request
 // is the router's choice and is recorded nowhere. A $/DEFECT figure was
 // therefore a point inside a band whose width is a property of the model, and
 // the five models with no band at all are the five qwen entries, so the error
@@ -442,7 +414,7 @@ type Price struct {
 	// five-minute rate is the cheaper of the two, which is the direction that
 	// flatters a model into being the default.
 	//
-	// Nothing in open-nitpick enables prompt caching today, so this refusal
+	// Nothing in nitpick enables prompt caching today, so this refusal
 	// should never fire, which is why it is encoded rather than left as a
 	// comment: "no path sends these tokens" is a property of this month's call
 	// sites, and the accounting has to be right the month somebody adds one.
@@ -759,7 +731,7 @@ func parsePrice(raw rawPrice) (Price, error) {
 func parseRouting(raw *rawRouting, base Rates, endpoint string) (Routing, error) {
 	if raw == nil {
 		return Routing{}, fmt.Errorf("has no routing block: OpenRouter serves most of this battery from " +
-			"several endpoints at different rates and open-nitpick pins none of them, so an entry that " +
+			"several endpoints at different rates and nitpick pins none of them, so an entry that " +
 			"records one rate and says nothing about the others reports a point as though it were the price")
 	}
 
@@ -1708,7 +1680,7 @@ func (r CostRow) banded(c Cost) Cost {
 	scale := c.USD / total
 	c.Low, c.High, c.Banded = low*scale, high*scale, true
 	c.BandReason = fmt.Sprintf("%s costs $%.6f to $%.6f here depending on which of its %d endpoints served the "+
-		"request (cheapest %s, dearest %s); the printed amount is the %s rate. open-nitpick pins no provider, "+
+		"request (cheapest %s, dearest %s); the printed amount is the %s rate. nitpick pins no provider, "+
 		"so nothing records which one it was — pin one to collapse this to a single number",
 		r.Model, c.Low, c.High, r.Price.Routing.Endpoints,
 		r.Price.Routing.Cheapest, r.Price.Routing.Dearest, r.Price.Endpoint)
@@ -2068,15 +2040,15 @@ const CostReadingLegend = "$/DEFECT IS NOT A RANKING ON ITS OWN. It is minimised
 	"be ranked. An amount marked ! was priced from a rate old enough to recapture. " +
 	"AN AMOUNT MARKED ~ IS ONE POINT INSIDE A ROUTING BAND. OpenRouter serves most of this battery from " +
 	"several endpoints at different rates — SPREAD is how many times dearer the dearest is — and " +
-	"open-nitpick pins no provider, so which one served a request is unrecorded. Two such amounts may be " +
+	"nitpick pins no provider, so which one served a request is unrecorded. Two such amounts may be " +
 	"ordered only if their bands are disjoint; the pairs that fail that test are listed above as NOT " +
 	"ORDERABLE. The five qwen rows have a spread of 1.0x and are exact, which is why the marker matters: " +
 	"the column mixes exact figures with figures that could be several times either way. Pin a provider " +
 	"and the band collapses. " +
-	"EVERY AMOUNT HERE IS A LOWER BOUND, by two stated blind spots: a call that errored (FAILED) may " +
-	"still have been billed for a response that was never delivered, and the meter sits outside the " +
-	"SDK's retry loop, so a request that succeeded on its second attempt contributes only the second " +
-	"attempt's tokens. Neither is knowable from a response, and neither is filled in from a guess. " +
+	"EVERY AMOUNT HERE IS A LOWER BOUND: a call that errored (FAILED) may still have been billed " +
+	"without returning usage. Failed provider attempts and retry attempts are retained; missing " +
+	"usage is not filled in from a guess. Requests and timing count logical calls, while retained " +
+	"usage records count provider attempts. " +
 	RateLegend + " Here that means RECALL and NOISE: RECALL is printed as the defects located over the " +
 	"defects planted in the PRICED reviews, and NOISE as invented findings per priced review. Both step " +
 	"by one whole finding, and DEFECTS and PRICED are the counts they step over. " +

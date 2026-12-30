@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // The case the path check was assumed to catch and never did: a reported path,
@@ -90,7 +90,7 @@ func TestAClaimAtAnUnreportedLineIsDropped(t *testing.T) {
 		t.Fatalf("Review: %v", err)
 	}
 	for _, f := range report.Findings {
-		if f.Title == "Something else entirely" {
+		if f.Line == elsewhere.Line {
 			t.Errorf("a claim at an unreported line was published: %+v", f)
 		}
 	}

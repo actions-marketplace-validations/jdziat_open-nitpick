@@ -10,14 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-
 	"strings"
+	"time"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 
-	"github.com/jdziat/open-nitpick/internal/fullreview"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/fullreview"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // runFullReview reviews a repository, or the paths named, rather than a
@@ -46,6 +46,7 @@ func runTreeReview(ctx context.Context, name string, args []string, score bool) 
 	fs.StringVar(&f.instruction, "instruction", "", "extra instruction for this run only")
 	fs.IntVar(&budget, "budget", 0, "stop after this many estimated tokens of source (0: the whole tree)")
 	fs.BoolVar(&f.noLinters, "no-linters", false, "skip analyzers even when configured")
+	f.insights.register(fs)
 	fs.BoolVar(&f.verbose, "v", false, "verbose logging")
 	fs.StringVar(&f.logFormat, "log-format", "text", "log format: text or json")
 	fs.Usage = func() {
@@ -59,6 +60,9 @@ func runTreeReview(ctx context.Context, name string, args []string, score bool) 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := f.insights.check(); err != nil {
+		return err
+	}
 
 	log := newLogger(f.verbose, f.logFormat)
 	report, tree, err := treeReview(ctx, &f, fs.Args(), budget, log, os.Stdout)
@@ -66,7 +70,8 @@ func runTreeReview(ctx context.Context, name string, args []string, score bool) 
 		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "\nReviewed %d file(s): %s\n", report.Plan.Files(), report.Counts)
+	reviewed, failed := fullreview.Reviewed(report, tree)
+	fmt.Fprintf(os.Stderr, "\nReviewed %d file(s): %s\n", len(reviewed), report.Counts)
 	printPolicy(report)
 	printLinters(report)
 	printOverruled(report)
@@ -81,7 +86,7 @@ func runTreeReview(ctx context.Context, name string, args []string, score bool) 
 	// After the output, not instead of it. full-review and repo-score returned
 	// nil unconditionally, so a tree review whose triage died exited 0 and read
 	// as a finished score.
-	if !report.PipelineComplete() {
+	if !report.PipelineComplete() || len(failed) > 0 {
 		return errIncomplete
 	}
 	return nil
@@ -93,6 +98,10 @@ func runTreeReview(ctx context.Context, name string, args []string, score bool) 
 // its stdout is the protocol. Shared by the commands and the server so the
 // overrides below are made once.
 func treeReview(ctx context.Context, f *reviewFlags, paths []string, budget int, log *slog.Logger, out io.Writer) (*review.Report, *vcs.Tree, error) {
+	return treeReviewWithOptions(ctx, f, paths, budget, false, log, out)
+}
+
+func treeReviewWithOptions(ctx context.Context, f *reviewFlags, paths []string, budget int, pedantic bool, log *slog.Logger, out io.Writer) (*review.Report, *vcs.Tree, error) {
 	repo, err := filepath.Abs(f.repo)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve repo path: %w", err)
@@ -116,6 +125,12 @@ func treeReview(ctx context.Context, f *reviewFlags, paths []string, budget int,
 	cfg.Review.RelatedContext = true
 	cfg.Review.RelatedContextCallers = true
 	cfg.Review.Slop = true
+	// Most slop rules (9 of 12) and style findings are filed at nit; lower the
+	// floor so a repository's PR min_severity does not silently drop them.
+	cfg.Review.MinSeverity = config.SeverityNit
+	if pedantic {
+		cfg.Persona.Nitpick = config.NitpickPedantic
+	}
 	cfg.Review.MaxFiles = 1 << 30 // the whole tree is the point; -budget bounds it
 	cfg.Review.Incremental = false
 	// osv-scanner is opt-in for a pull request review because it queries
@@ -129,7 +144,20 @@ func treeReview(ctx context.Context, f *reviewFlags, paths []string, budget int,
 	tree := vcs.NewTree(vcs.NewLocal(repo, out), paths)
 	tree.MaxBytes = cfg.Review.MaxFileBytes
 	tree.Budget = budget
+	// Skip ignored non-lockfile paths before they can consume -budget.
+	tree.Ignore = func(p string) bool {
+		if !cfg.Ignored(p) {
+			return false
+		}
+		return !isLockfilePath(p)
+	}
 	ref := vcs.Ref{Head: vcs.Worktree}
+	f.insights.repoDir = repo
+	f.insights.useServer(cfg, log)
+	if err := f.insights.check(); err != nil {
+		log.Warn("insights unavailable for tree review", "error", err)
+		f.insights.url = ""
+	}
 
 	log.Info("reviewing the tree", "repo", repo, "paths", strings.Join(paths, ","), "budget", budget)
 	engine, err := newEngine(ctx, f, repo, cfg, tree, ref, log)
@@ -143,10 +171,20 @@ func treeReview(ctx context.Context, f *reviewFlags, paths []string, budget int,
 	// policy's author; the loaded configuration, with the overrides above,
 	// is the policy.
 	engine.Policy = nil
+	startedAt := time.Now()
 	report, err := engine.Review(ctx, ref)
+	if engine.ModelCalls != nil && report != nil {
+		report.ModelCalls = engine.ModelCalls()
+	}
 	if err != nil && (!errors.Is(err, review.ErrPublish) || report == nil) {
+		reportInsights(ctx, &f.insights, cfg, repo, log, resultError, report, ref, startedAt)
 		return nil, nil, err
 	}
+	result := classify(report, gate(report, f.failOn, cfg), f.allowDegradedTriage)
+	if _, failed := fullreview.Reviewed(report, tree); len(failed) > 0 && result != resultError {
+		result = resultError
+	}
+	reportInsights(ctx, &f.insights, cfg, repo, log, result, report, ref, startedAt)
 	return report, tree, nil
 }
 
@@ -158,4 +196,14 @@ func enableAdvisoryScanner(cfg *config.Config) {
 		return
 	}
 	cfg.Linters.Enabled = append(cfg.Linters.Enabled, "osv-scanner")
+}
+
+func isLockfilePath(p string) bool {
+	switch filepath.Base(p) {
+	case "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "go.mod", "Cargo.lock",
+		"poetry.lock", "Pipfile.lock", "requirements.txt", "Gemfile.lock", "composer.lock",
+		"pubspec.lock", "packages.lock.json", "gradle.lockfile", "pom.xml":
+		return true
+	}
+	return false
 }

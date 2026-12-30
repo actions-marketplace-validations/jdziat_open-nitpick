@@ -7,15 +7,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/llm"
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 	"github.com/zalando/go-keyring"
 )
 
-// clearKeystore empties the mock keystore TestMain installed, so each test
-// starts from nothing rather than from what an earlier one stored.
+// clearKeystore empties the mock keystore TestMain installed and points
+// XDG_CONFIG_HOME at a temp dir so each test starts from nothing.
 func clearKeystore(t *testing.T) {
 	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("NITPICK_USER_CONFIG", "")
 	for _, p := range llms.RegisteredProviders() {
 		_ = keyring.Delete(llm.KeyringService, p)
 	}

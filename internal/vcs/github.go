@@ -99,6 +99,35 @@ func (b bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(clone)
 }
 
+type githubOriginTransport struct {
+	origin *url.URL
+	next   http.RoundTripper
+}
+
+func (t githubOriginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if sameHTTPOrigin(req.URL, t.origin) {
+		return t.next.RoundTrip(req)
+	}
+	// Raw file downloads can be on another origin, without API credentials.
+	clone := req.Clone(req.Context())
+	clone.Header.Del("Authorization")
+	return http.DefaultTransport.RoundTrip(clone)
+}
+
+func sameHTTPOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func rejectRedirectDowngrade(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+		return errors.New("HTTPS to HTTP redirect refused")
+	}
+	return nil
+}
+
 // timeSleep is the clock the abuse retry waits on; tests replace it.
 var timeSleep = time.Sleep
 
@@ -122,6 +151,16 @@ func (r *retryOnAbuse) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 		}
 		timeSleep(wait)
+		// The first attempt consumed req.Body, and sending it again would
+		// send ContentLength bytes of nothing on every POST.
+		if req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			req = req.Clone(req.Context())
+			req.Body = body
+		}
 	}
 }
 
@@ -130,7 +169,7 @@ func NewGitHub(opts GitHubOptions) (*GitHub, error) {
 	// The credential transport is attached before NewClient because go-github
 	// copies the client it is given: a transport attached later lands on a
 	// discarded copy, which is how the retry once silently disappeared.
-	base := &http.Client{Timeout: requestTimeout}
+	base := &http.Client{Timeout: requestTimeout, CheckRedirect: rejectRedirectDowngrade}
 	var client *github.Client
 	var enterpriseURL *url.URL
 
@@ -152,11 +191,16 @@ func NewGitHub(opts GitHubOptions) (*GitHub, error) {
 		enterpriseURL = parsed
 	}
 
+	origin := enterpriseURL
+	if origin == nil {
+		origin = &url.URL{Scheme: "https", Host: "api.github.com"}
+	}
+
 	if opts.Installations != nil {
 		// Self-refreshing installation credentials own the Authorization
 		// header; the transport minted the token and renews it before it
 		// expires, so no static token is required or used here.
-		base.Transport = &retryOnAbuse{next: opts.Installations}
+		base.Transport = &retryOnAbuse{next: githubOriginTransport{origin: origin, next: opts.Installations}}
 		client = github.NewClient(base)
 		if enterpriseURL != nil {
 			// Assigning nil would overwrite the default BaseURL that
@@ -175,7 +219,7 @@ func NewGitHub(opts GitHubOptions) (*GitHub, error) {
 		if token == "" {
 			return nil, errors.New("github: a token is required (set GITHUB_TOKEN)")
 		}
-		base.Transport = &retryOnAbuse{next: bearerTransport{token: token}}
+		base.Transport = &retryOnAbuse{next: githubOriginTransport{origin: origin, next: bearerTransport{token: token}}}
 		client = github.NewClient(base)
 		if enterpriseURL != nil {
 			client.BaseURL = enterpriseURL
@@ -218,6 +262,7 @@ func (g *GitHub) PullRequest(ctx context.Context, ref Ref) (*PullRequest, error)
 		HeadRepo: pr.GetHead().GetRepo().GetFullName(),
 		BaseRepo: pr.GetBase().GetRepo().GetFullName(),
 		Draft:    pr.GetDraft(),
+		Closed:   pr.GetState() == "closed",
 	}
 	if repositoryURL := pr.GetHead().GetRepo().GetHTMLURL(); repositoryURL != "" && out.HeadSHA != "" {
 		out.SourceBaseURL = strings.TrimSuffix(repositoryURL, "/") + "/blob/" + url.PathEscape(out.HeadSHA)
@@ -271,7 +316,12 @@ func (g *GitHub) Diff(ctx context.Context, ref Ref) ([]byte, error) {
 // localDiff is the pull request's diff from a checkout: head against the
 // merge base with base, which is what the API's diff shows.
 func localDiff(ctx context.Context, checkout, base, head string) ([]byte, error) {
-	return (&Local{Dir: checkout}).gitRaw(ctx, "diff", "--no-color", "--no-ext-diff", "--find-renames", base+"..."+head)
+	for _, rev := range []string{base, head} {
+		if err := validateGitRef(rev); err != nil {
+			return nil, err
+		}
+	}
+	return NewLocal(checkout, nil).Diff(ctx, Ref{Base: base, Head: head})
 }
 
 // BaseRevision returns the commit the pull request is measured against.
@@ -292,6 +342,29 @@ func (g *GitHub) BaseRevision(ctx context.Context, ref Ref) (string, error) {
 		return name, nil
 	}
 	return "", fmt.Errorf("github: %s: %w", ref, ErrNoBaseRevision)
+}
+
+// TreePaths lists every file of a revision, as repository-relative paths. It fails when
+// the forge truncates the listing, since a partial list would read as a smaller repository.
+func (g *GitHub) TreePaths(ctx context.Context, ref Ref) ([]string, error) {
+	commit, _, err := g.client.Git.GetCommit(ctx, ref.Owner, ref.Repo, ref.Head)
+	if err != nil {
+		return nil, fmt.Errorf("read the revision: %w", err)
+	}
+	tree, _, err := g.client.Git.GetTree(ctx, ref.Owner, ref.Repo, commit.GetTree().GetSHA(), true)
+	if err != nil {
+		return nil, fmt.Errorf("list the revision: %w", err)
+	}
+	if tree.GetTruncated() {
+		return nil, errors.New("the forge truncated the file listing")
+	}
+	out := make([]string, 0, len(tree.Entries))
+	for _, e := range tree.Entries {
+		if e.GetType() == "blob" {
+			out = append(out, e.GetPath())
+		}
+	}
+	return out, nil
 }
 
 // FileContent fetches a file at the pull request's head.
@@ -458,6 +531,65 @@ func (g *GitHub) PublishReview(ctx context.Context, ref Ref, review Review) erro
 	if truncated > 0 {
 		body += fmt.Sprintf("\n\n_%d further finding(s) were omitted to keep this review readable._", truncated)
 	}
+	// After the bound, and only whole: a cut index would end inside its
+	// <details> block and swallow the markers that follow. A summary already at
+	// its limit goes without the index, which is a convenience and not a record.
+	limit := maxSummaryBytes - reservedMarkerBytes
+	room := limit - len(body)
+	// The off-diff findings are budgeted as a part of their own. The inline index is kept only
+	// when their one-line count fits beside it, so a summary too full for the list still says how
+	// many findings are outside the diff; the full list is added only when it fits after that.
+	// The grouped builder already leaves leftOutNoteBytes free, more than the count line needs.
+	offFull, offCount := offDiffIndex(review.OffDiff), offDiffCount(review.OffDiff)
+	var index string
+	if review.GroupIndex {
+		index = g.findingIndexBySeverity(ref, comments, room)
+	} else {
+		index = g.findingIndex(ref, comments)
+	}
+	// Labelled before it is measured: the new heading is longer, and a count line that fitted
+	// beside the unlabelled index would not fit beside this one.
+	if index != "" && offCount != "" {
+		index = labelInline(index)
+	}
+	if len(index)+len(offCount) > room {
+		index = ""
+	}
+	switch remaining := room - len(index); {
+	case offFull != "" && len(offFull) <= remaining:
+		index += offFull
+	case offCount != "" && len(offCount) <= remaining:
+		index += offCount
+	}
+	if !review.OmitIndex && index != "" {
+		// Place the index at SummaryIndexAnchor when present so actionable
+		// findings sit directly beneath the verdict and above collapsed details;
+		// otherwise fall back to sitting immediately above SummaryFooter.
+		trimmed := strings.Trim(index, "\n")
+		switch {
+		case strings.Contains(body, SummaryIndexAnchor):
+			body = strings.Replace(body, SummaryIndexAnchor, trimmed, 1)
+		case strings.LastIndex(body, SummaryFooter) >= 0:
+			i := strings.LastIndex(body, SummaryFooter)
+			body = body[:i] + strings.TrimLeft(index, "\n") + "\n\n" + body[i:]
+		default:
+			body += index
+		}
+	} else {
+		body = stripIndexAnchor(body)
+	}
+	// Last of the summary's own parts, so a sticky comment carries the index and
+	// the omitted-findings note and the review keeps only the pointer. The
+	// comment is written before the review is sent, because the review body
+	// links to it; a review that then fails leaves the comment edited, which
+	// costs nothing, since the next round edits it again.
+	body = g.moveSummaryToSticky(ctx, ref, review, body, len(comments))
+	// A review with no summary still carries markers, and a review without the
+	// bot marker is invisible to PriorReview: its head, its round and its spend
+	// would never be read back. So the markers get a body to ride on.
+	if body == "" && (review.Head != "" || review.Round || review.Spend > 0) {
+		body = defaultReviewBody(len(comments), "")
+	}
 	if body != "" {
 		body += "\n" + g.Bot
 	}
@@ -469,6 +601,9 @@ func (g *GitHub) PublishReview(ctx context.Context, ref Ref, review Review) erro
 	}
 	if !review.Incomplete && review.Head != "" {
 		body += "\n" + completionMarker(review.Head)
+	}
+	if review.Round {
+		body += "\n" + roundMarker
 	}
 	if marker := spendMarker(review.Spend); marker != "" {
 		body += "\n" + marker
@@ -487,6 +622,9 @@ func (g *GitHub) PublishReview(ctx context.Context, ref Ref, review Review) erro
 
 		body := stripMarkers(c.Body) + "\n" + g.Bot
 		if marker := fingerprintMarker(c.Fingerprint, c.Class); marker != "" {
+			body += "\n" + marker
+		}
+		if marker := severityMarker(c.Severity); marker != "" && c.Fingerprint != "" {
 			body += "\n" + marker
 		}
 
@@ -624,6 +762,12 @@ func (g *GitHub) PriorReview(ctx context.Context, ref Ref) (*PriorReview, error)
 			if spent, ok := parseSpend(body); ok {
 				out.Spend += spent
 			}
+			// Counted here for the same reason: every earlier finished run is
+			// a round, whichever one owns Head. A review from before round
+			// markers existed counts when it carries the completion marker.
+			if roundPattern.MatchString(body) || completionPattern.MatchString(body) {
+				out.Rounds++
+			}
 
 			head, ok := parseHead(body)
 			if r.GetID() < latestID {
@@ -668,8 +812,10 @@ func (g *GitHub) PriorReview(ctx context.Context, ref Ref) (*PriorReview, error)
 				ID:          c.GetID(),
 				Path:        c.GetPath(),
 				Line:        c.GetLine(),
+				StartLine:   c.GetStartLine(),
 				Fingerprint: fp,
 				Class:       class,
+				Severity:    parseSeverity(body),
 				Body:        body,
 			})
 		}
@@ -769,13 +915,28 @@ func (g *GitHub) ChangedSince(ctx context.Context, ref Ref, since string) ([]str
 	return paths, true, nil
 }
 
+// stripIndexAnchor removes an unused SummaryIndexAnchor along with extra blank
+// lines it introduced so summaries without an injected index stay tidy.
+func stripIndexAnchor(body string) string {
+	if !strings.Contains(body, SummaryIndexAnchor) {
+		return body
+	}
+	body = strings.ReplaceAll(body, "\n\n"+SummaryIndexAnchor+"\n\n", "\n\n")
+	body = strings.ReplaceAll(body, "\n"+SummaryIndexAnchor+"\n", "\n")
+	return strings.ReplaceAll(body, SummaryIndexAnchor, "")
+}
+
 // defaultReviewBody is used when summaries are disabled, since GitHub requires
 // a body for COMMENT and REQUEST_CHANGES reviews.
 func defaultReviewBody(comments int, marker string) string {
 	if comments == 0 {
-		return "open-nitpick found nothing to comment on.\n" + marker
+		return "Review passed — no issues found.\n" + marker
 	}
-	return fmt.Sprintf("open-nitpick left %d inline comment(s).\n%s", comments, marker)
+	noun := "inline comments"
+	if comments == 1 {
+		noun = "inline comment"
+	}
+	return fmt.Sprintf("nitpick left %d %s.\n%s", comments, noun, marker)
 }
 
 // maxSummaryBytes keeps the fallback body inside GitHub's limit.
@@ -788,6 +949,11 @@ const maxSummaryBytes = 60000
 // reservedMarkerBytes is the room kept under maxSummaryBytes for the bot,
 // head, completion and spend markers a body gets after it is bounded.
 const reservedMarkerBytes = 1000
+
+// SummaryBudget is the most a review summary may be before the forge cuts it from the end. A
+// renderer that wants a part of the body to survive has to fit it under this, since what is
+// cut is whatever was written last.
+const SummaryBudget = maxSummaryBytes - reservedMarkerBytes
 
 // postDraftsAlone posts each draft as its own review comment and returns how
 // many the forge accepted.
@@ -829,7 +995,7 @@ func summaryFallbackFor(body string, cause error) string {
 // degradation does not look like a clean review.
 func summaryFallback(body string, cause error) string {
 	if strings.TrimSpace(body) == "" {
-		body = "open-nitpick could not attach inline comments to this pull request."
+		body = "nitpick could not attach inline comments to this pull request."
 	}
 
 	note := fmt.Sprintf("\n\n_Inline comments could not be posted (%v)._", truncateBytes(cause.Error(), 500))
@@ -1106,6 +1272,29 @@ func (g *GitHub) CommentOnPullRequest(ctx context.Context, ref Ref, body string)
 	return nil
 }
 
+// CreateIssue opens a GitHub issue in the pull request's base repository and
+// returns its number and HTML URL.
+func (g *GitHub) CreateIssue(ctx context.Context, ref Ref, title, body string, labels []string) (CreatedIssue, error) {
+	if err := validateRef(ref); err != nil {
+		return CreatedIssue{}, err
+	}
+	req := &github.IssueRequest{
+		Title: github.Ptr(title),
+		Body:  github.Ptr(body),
+	}
+	if len(labels) > 0 {
+		req.Labels = &labels
+	}
+	issue, _, err := g.client.Issues.Create(ctx, ref.Owner, ref.Repo, req)
+	if err != nil {
+		return CreatedIssue{}, fmt.Errorf("github: create issue on %s/%s: %w", ref.Owner, ref.Repo, err)
+	}
+	return CreatedIssue{
+		Number: issue.GetNumber(),
+		URL:    issue.GetHTMLURL(),
+	}, nil
+}
+
 // ThreadComments returns a thread's comments, oldest first: the root and
 // every reply to it.
 func (g *GitHub) ThreadComments(ctx context.Context, ref Ref, rootID int64) ([]ThreadComment, error) {
@@ -1200,6 +1389,36 @@ func (g *GitHub) CountAnswers(ctx context.Context, ref Ref) (int, error) {
 	}
 }
 
+// OwnComments returns the bodies of the conversation comments this reviewer posted on a pull
+// request that contain text. A comment counts only when it is authenticated as the reviewer
+// and carries its marker, so nobody else can write a record that is read back as ours.
+func (g *GitHub) OwnComments(ctx context.Context, ref Ref, text string) ([]string, error) {
+	if err := validateRef(ref); err != nil {
+		return nil, err
+	}
+	actor, err := g.postingActor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	opts := &github.IssueListCommentsOptions{ListOptions: github.ListOptions{PerPage: 100}}
+	for {
+		comments, resp, err := g.client.Issues.ListComments(ctx, ref.Owner, ref.Repo, ref.Number, opts)
+		if err != nil {
+			return nil, fmt.Errorf("github: list comments on %s: %w", ref, err)
+		}
+		for _, c := range comments {
+			if c.GetUser().GetID() == actor && strings.Contains(c.GetBody(), g.Bot) && strings.Contains(c.GetBody(), text) {
+				out = append(out, c.GetBody())
+			}
+		}
+		if resp == nil || resp.NextPage == 0 {
+			return out, nil
+		}
+		opts.Page = resp.NextPage
+	}
+}
+
 // React acknowledges a comment with a reaction (eyes while working, +1 when
 // done), on an inline comment or a conversation comment.
 func (g *GitHub) React(ctx context.Context, ref Ref, commentID int64, inline bool, content string) error {
@@ -1216,4 +1435,22 @@ func (g *GitHub) React(ctx context.Context, ref Ref, commentID int64, inline boo
 		return fmt.Errorf("github: react on %s: %w", ref, err)
 	}
 	return nil
+}
+
+// IsTeamMember reports whether login is an active member of org's team.
+//
+// A 404 is "not a member", which is what the forge says for a person outside
+// the team, and also what it says to a token that may not read the
+// organisation. The two cannot be told apart, so a token without read:org sees
+// everyone as outside the team; the caller then refuses, which is the safe
+// direction. Any other failure is returned so the caller refuses and says why.
+func (g *GitHub) IsTeamMember(ctx context.Context, org, slug, login string) (bool, error) {
+	m, resp, err := g.client.Teams.GetTeamMembershipBySlug(ctx, org, slug, login)
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("github: read %s's membership of %s/%s: %w", login, org, slug, err)
+	}
+	return m.GetState() == "active", nil
 }

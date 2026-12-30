@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/linters"
-	"github.com/jdziat/open-nitpick/internal/practices"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/standards"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/linters"
+	"github.com/nitpick-oss/nitpick/internal/practices"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/standards"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 type engineeringReviewPolicy struct {
@@ -51,6 +51,9 @@ func (p *engineeringReviewPolicy) ResolvePolicy(ctx context.Context, ref vcs.Ref
 	}
 	scoped := *cfg
 	applyEngineeringScope(&scoped)
+	// Nested model checks clear markers on their synthetic input; the outer
+	// review still honors the operator's accepted skip policy.
+	scoped.Review.SkipMarkers = slices.Clone(cfg.Review.SkipMarkers)
 	if p.selected != nil {
 		p.selected()
 	}
@@ -179,15 +182,26 @@ func assessReviewPractices(ctx context.Context, root string, cfg *config.Config,
 	r.Checks = append(r.Checks, conventions)
 	var inventoryFiles []standards.File
 	var metadataErrors []string
+	// The boundary check reads the Go of the whole change and not only what this run
+	// re-read. An incremental run re-reads the files that moved since its baseline, so
+	// a push of non-Go files to a change that holds Go would otherwise leave the
+	// required check with no Go to inspect and fail the run. The extra files go to this
+	// check alone: the measurements above describe only what was reviewed.
+	design := slices.Clone(files)
+	var unread []string
+	if len(cfg.Practices.Boundaries) > 0 {
+		var extra []standards.File
+		extra, unread = unreadGoSources(ctx, cfg, provider, ref, reviewReport.Change, files, frozen)
+		design = append(design, extra...)
+	}
 	if execution := reviewReport.DesignExecution; execution != nil {
-		inventoryFiles, metadataErrors = frozenDesignContext(files, execution)
+		inventoryFiles, metadataErrors = frozenDesignContext(design, execution)
 	} else {
-		inventoryFiles, metadataErrors = designContextFiles(ctx, provider, ref, files)
+		inventoryFiles, metadataErrors = designContextFiles(ctx, provider, ref, design)
 	}
+	metadataErrors = append(metadataErrors, unread...)
 	inventory, boundaries := practices.InspectDesign(inventoryFiles, cfg.Practices.Boundaries)
-	if boundaries.State == practices.Unavailable && len(reviewReport.Files) > 0 && !goBoundaryChange(reviewReport.Files) {
-		boundaries.State, boundaries.Reason = practices.NotApplicable, "change contains no Go source or module boundary changes"
-	}
+	relaxBoundaries(&boundaries, reviewReport.Change)
 	inventory.Errors = append(inventory.Errors, metadataErrors...)
 	if len(metadataErrors) > 0 && len(cfg.Practices.Boundaries) > 0 {
 		boundaries.State, boundaries.Reason = practices.Partial, strings.Join(metadataErrors, "; ")
@@ -280,6 +294,14 @@ func reviewAnalyzerCheck(files []standards.File, report *review.Report, cfg *con
 	for _, uncovered := range report.Uncovered {
 		c.State, c.Reason = practices.Partial, "analyzer reported incomplete coverage: "+string(uncovered.Reason)
 	}
+	if cfg.Linters.Mode != config.LinterOff {
+		for _, name := range cfg.Linters.Enabled {
+			if _, ok := described[name]; !ok {
+				c.State, c.Reason = practices.Unavailable, "unknown enabled analyzer: "+name
+				break
+			}
+		}
+	}
 	for _, finding := range report.AnalyzerFindings {
 		c.Findings = append(c.Findings, practices.Finding{Rule: finding.Source, Target: practices.Target{Kind: practices.FileTarget, ID: finding.Path, Line: finding.Line}, Title: finding.Title,
 			Rationale: finding.Rationale, Remedy: finding.Suggestion, Severity: finding.Severity, Blocking: true, Sources: []string{finding.Source}})
@@ -290,18 +312,56 @@ func reviewAnalyzerCheck(files []standards.File, report *review.Report, cfg *con
 	// non-nil), and its Skipped entries are design-task packing limits like
 	// "exceeds review.max_files_per_request": about what the model's design
 	// pass could read, not about golangci-lint or yamllint, which run over
-	// every changed file directly. Reading that packing limit as analyzer
+	// the changed files directly. Reading that packing limit as analyzer
 	// coverage made linters partial on every design task that did not fit a
 	// batch, regardless of whether the file was linted. Analyzer coverage
-	// gaps are already reported precisely through report.Uncovered above.
+	// gaps are already reported precisely through report.Uncovered above. A generated or no-change
+	// skip leaves the file linted or skipped for the same reason the planner skipped it, so it is not
+	// a coverage gap. A binary skip is a gap only for a path an analyzer reads by extension: the
+	// linters skip a file git marks binary, so a .go or .sh file marked so by .gitattributes was never
+	// linted, while a picture is read by none (#428).
 	if report.Plan != nil && report.DesignExecution == nil {
 		for _, skip := range report.Plan.Skipped {
-			if skip.Reason != bundle.ReasonIgnored && skip.Reason != bundle.ReasonDeleted {
+			if !skip.Ordinary() {
 				c.State, c.Reason = practices.Partial, skip.Reason
+			}
+			if skip.Reason == bundle.ReasonBinary && claimsCoverage(c.State) && readByASelectedAnalyzer(selected, described, skip.Path) {
+				markBinaryLintableUncovered(&c, skip.Path)
 			}
 		}
 	}
 	return c
+}
+
+// claimsCoverage reports whether a row says analyzers looked at the change, which is the only row a
+// file they did not read can contradict. A row for analyzers that were off, not selected or unknown
+// makes no such claim, and its own reason is the more useful answer than a gap.
+func claimsCoverage(state practices.State) bool {
+	return state == practices.Completed || state == practices.Partial || state == practices.NotApplicable
+}
+
+// readByASelectedAnalyzer reports whether a selected analyzer reads a file with this path by its
+// extension. A picture or an archive is read by none, so a binary skip of one is not a gap.
+func readByASelectedAnalyzer(selected []string, described map[string]linters.CatalogEntry, file string) bool {
+	for _, name := range selected {
+		if described[name].Reads(file) {
+			return true
+		}
+	}
+	return false
+}
+
+// markBinaryLintableUncovered records that a file an analyzer would read was never given to one
+// because git marks it binary (a .gitattributes "binary" or "-diff", or a NUL byte). The linters
+// skip such a file, and without this it is counted as examined or not counted at all (#428).
+func markBinaryLintableUncovered(c *practices.Check, file string) {
+	target := practices.Target{Kind: practices.FileTarget, ID: file}
+	if !slices.Contains(c.Planned, target) {
+		c.Planned = append(c.Planned, target)
+	}
+	c.Examined = slices.DeleteFunc(c.Examined, func(t practices.Target) bool { return t == target })
+	c.Omitted = append(c.Omitted, practices.Omission{Target: target, Reason: "git marks this file binary, so no analyzer read it; add it to review.ignore if that is intended"})
+	c.State, c.Reason = practices.Partial, "an analyzer-readable file is marked binary, so no analyzer read it"
 }
 
 func designContextFiles(ctx context.Context, provider vcs.Provider, ref vcs.Ref, files []standards.File) ([]standards.File, []string) {
@@ -338,6 +398,52 @@ func designContextFiles(ctx context.Context, provider vcs.Provider, ref vcs.Ref,
 		}
 	}
 	return out, problems
+}
+
+// unreadGoSources fetches the Go files of the change that this run did not re-read, for the
+// boundary check. When a frozen design snapshot already holds the file, those bytes are reused
+// without another provider read. A deleted file has no source and no edges, and an ignored one
+// is outside the policy, so neither is fetched. A file that cannot be read is named in the
+// problems and not skipped, which leaves the check partial: the run could not see that file.
+func unreadGoSources(ctx context.Context, cfg *config.Config, provider vcs.Provider, ref vcs.Ref, change diff.Files, have []standards.File, frozen map[string][]byte) ([]standards.File, []string) {
+	seen := map[string]bool{}
+	for _, file := range have {
+		seen[file.Path] = true
+	}
+	var out []standards.File
+	var problems []string
+	for _, file := range change {
+		if path.Ext(file.Path) != ".go" || file.Kind == diff.ChangeDeleted || cfg.Ignored(file.Path) || seen[file.Path] {
+			continue
+		}
+		seen[file.Path] = true
+		if body, ok := frozen[file.Path]; ok {
+			out = append(out, standards.File{Path: file.Path, Src: body})
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return out, append(problems, file.Path+": "+err.Error())
+		}
+		body, err := provider.FileContent(ctx, ref, file.Path)
+		if err != nil {
+			problems = append(problems, file.Path+": source unavailable for the boundary check")
+			continue
+		}
+		out = append(out, standards.File{Path: file.Path, Src: body})
+	}
+	return out, problems
+}
+
+// relaxBoundaries turns an unavailable design-boundaries check into an
+// inapplicable one when the whole pull request, not only the part this run
+// re-read, provably holds nothing that can move a Go package edge. An empty
+// change proves nothing and stays unavailable: it is how a run that read no
+// diff at all looks.
+func relaxBoundaries(check *practices.Check, change diff.Files) {
+	if check.State != practices.Unavailable || len(change) == 0 || goBoundaryChange(change) {
+		return
+	}
+	check.State, check.Reason = practices.NotApplicable, "change contains no Go source or module boundary changes"
 }
 
 // goBoundaryChange reports whether the change can move a Go package edge. A

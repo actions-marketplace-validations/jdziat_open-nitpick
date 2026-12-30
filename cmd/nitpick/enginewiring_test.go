@@ -16,7 +16,7 @@ import (
 // TestTheReviewEngineIsWiredAgainstTheChangesOwnPolicy guards one constructor
 // and says in its own header that dropping the wiring elsewhere is a clean
 // build and a green suite. It was right: a second constructor had neither
-// field, so `@open-nitpick improve` ran a whole review under configuration the
+// field, so `@nitpick-review improve` ran a whole review under configuration the
 // change supplied, and internal/review's nil branch said nothing about it.
 //
 // A scan rather than a list, for the reason internal/config's modelRoleKeys is
@@ -28,13 +28,10 @@ func TestEveryReviewingEngineResolvesItsPolicy(t *testing.T) {
 		t.Fatalf("root: %v", err)
 	}
 
-	// The two that review no pull request. A tree review changes every file by
-	// construction and its operator is the policy's author; the eval harness
-	// reviews fixtures with no forge behind them.
+	// Tree reviews and security scans use the operator's policy directly.
 	exempt := map[string]string{
 		filepath.Join(root, "cmd", "nitpick", "fullreview.go"): "a tree review, whose operator wrote the policy",
 		filepath.Join(root, "cmd", "nitpick", "security.go"):   "a tree security scan, whose operator wrote the policy",
-		filepath.Join(root, "internal", "evals", "harness.go"): "fixtures, with no forge and no base revision",
 	}
 	used := map[string]bool{}
 
@@ -240,20 +237,23 @@ func TestTheCommandIsParsedAgainstTheResolvedMention(t *testing.T) {
 	}
 	text := string(body)
 
-	if !strings.Contains(text, "converse.Command(ev.Body, policy.Review.Mention)") {
+	if !strings.Contains(text, "converse.Command(body, policyMention)") {
 		t.Error("the command is chosen by the mention the change supplied, including which command")
+	}
+	if !strings.Contains(text, "settleRequest(ev.Body, fromFile, mention, policy.Review.Mention, kind, text)") {
+		t.Error("the accepted policy's mention no longer reaches the second parse")
 	}
 
 	// After the resolution, not before it.
 	resolve := strings.Index(text, "respondPolicy(ctx,")
-	reparse := strings.Index(text, "converse.Command(ev.Body, policy.Review.Mention)")
+	reparse := strings.Index(text, "settleRequest(ev.Body,")
 	if resolve < 0 || reparse < 0 || reparse < resolve {
 		t.Error("the second parse does not follow the resolution")
 	}
 
 	// And only when the handle came from the file. An explicit -mention is the
 	// operator naming it out of band, which no config may override.
-	if !strings.Contains(text, "if fromFile && policy.Review.Mention != mention {") {
+	if !strings.Contains(text, "if fromFile && policyMention != mention {") {
 		t.Error("a config file can override an operator's -mention flag")
 	}
 }
@@ -277,9 +277,7 @@ func TestEveryReviewingEngineIsOfferedTheStandards(t *testing.T) {
 	// covered rather than excused, and naming it here would be an exemption
 	// the scan never reaches: a claim nobody checks, which is what the policy
 	// scan above learned the same way.
-	exempt := map[string]string{
-		filepath.Join(root, "internal", "evals", "harness.go"): "fixtures, with no forge and no base revision",
-	}
+	exempt := map[string]string{}
 	used := map[string]bool{}
 
 	var missing []string

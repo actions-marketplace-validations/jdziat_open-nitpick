@@ -5,15 +5,15 @@ import (
 	"flag"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/converse"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/converse"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 func TestReviewMentionResumesAndRestartForcesFull(t *testing.T) {
 	for _, command := range []string{"review", "restart-review", "re-review", "rereview"} {
 		t.Run(command, func(t *testing.T) {
-			kind, _, ok := converse.Command("@open-nitpick "+command, "@open-nitpick")
+			kind, _, ok := converse.Command("@nitpick-review "+command, "@nitpick-review")
 			if !ok {
 				t.Fatal("command not recognized")
 			}

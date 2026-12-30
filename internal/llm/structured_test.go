@@ -1,17 +1,20 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // result is the payload the tests decode. It is deliberately small but has
@@ -733,5 +736,188 @@ func TestAStallThatExhaustedItsRetriesEscalates(t *testing.T) {
 	fake := newFakeLLM(stall())
 	if _, err := Extract[result](ctx, newTestClient(fake, config.StructuredSchema), nil); ShouldEscalate(err) {
 		t.Errorf("a cancelled caller escalated: %v", err)
+	}
+}
+
+// The capped first call logs its own time, and the retry's time was not recorded, so a retry that was
+// slow could not be told from a fast one (issue #214). The outcome line carries the whole request's
+// time, and the difference from the capped call's is the retry's.
+func TestARequestAnsweredAfterARetryLogsHowLongItTookInAll(t *testing.T) {
+	emptyCut := turn{content: "", finish: llms.FinishReasonLength}
+	fake := newFakeLLM(emptyCut, turn{content: validJSON})
+	client := newTestClient(fake, config.StructuredSchema)
+	var out bytes.Buffer
+	client.Log = slog.New(slog.NewTextHandler(&out, nil))
+	// Every look at the clock is 30 seconds later, so no test sleeps.
+	var at time.Time
+	client.clock = func() time.Time { at = at.Add(30 * time.Second); return at }
+
+	if _, err := Extract[result](context.Background(), client, nil, llms.WithMaxTokens(8192)); err != nil {
+		t.Fatal(err)
+	}
+
+	var outcome string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.Contains(line, "request answered after retries") {
+			outcome = line
+		}
+	}
+	// The request starts at the first look at the clock and the outcome is read two looks later, one
+	// minute on, and an elapsed time taken from anything else is a different number.
+	if !strings.Contains(outcome, "attempts=2") || !strings.Contains(outcome, "elapsed=1m0s") {
+		t.Errorf("outcome line = %q, want 2 attempts and the request's 1m0s", outcome)
+	}
+}
+
+// outcomeLine is the log line that ends a retried request, or "" when there was none. Other lines
+// of a retried request carry their own elapsed, so a check on the whole log would pass on those.
+func outcomeLine(log, message string) string {
+	for _, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, message) {
+			return line
+		}
+	}
+	return ""
+}
+
+// steppedClient logs into out and moves the clock 30 seconds at every look, so no test sleeps and
+// the time a request took is a count of looks.
+func steppedClient(fake *fakeLLM, out *bytes.Buffer) *Client {
+	client := newTestClient(fake, config.StructuredSchema)
+	client.Log = slog.New(slog.NewTextHandler(out, nil))
+	var at time.Time
+	client.clock = func() time.Time { at = at.Add(30 * time.Second); return at }
+	return client
+}
+
+func TestARequestThatFailedOnEveryAttemptLogsHowLongItTook(t *testing.T) {
+	stall := turn{err: fmt.Errorf("openai: generate content: %w", stallErr{})}
+	var out bytes.Buffer
+	client := steppedClient(newFakeLLM(stall, stall, stall, stall, stall), &out)
+	client.Spec.Timeout = time.Hour // so the wall clock does not end the retries early
+
+	_, _ = Extract[result](context.Background(), client, nil)
+
+	line := outcomeLine(out.String(), "request failed on every attempt")
+	// Four attempts, each looking at the clock for its own timing, from the first look: two minutes.
+	if !strings.Contains(line, "attempts=4") || !strings.Contains(line, "elapsed=2m0s") {
+		t.Fatalf("failure line = %q, want 4 attempts and the request's 2m0s", line)
+	}
+}
+
+// The JSON path reads its answers through generateContent, a second call site of the same log. A
+// request there that stalls once and then answers must log the time the whole request took.
+func TestAGenerateContentRequestAnsweredAfterARetryLogsHowLongItTookInAll(t *testing.T) {
+	stall := turn{err: fmt.Errorf("openai: generate content: %w", stallErr{})}
+	var out bytes.Buffer
+	client := steppedClient(newFakeLLM(stall, turn{content: validJSON}), &out)
+	client.Spec.Timeout = time.Hour
+
+	if _, err := generateContent(context.Background(), client, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// The request starts at the first look; the stall path and the retry decision each read the clock again, so the outcome is read three looks on: 90 seconds.
+	line := outcomeLine(out.String(), "request answered after retries")
+	if !strings.Contains(line, "attempts=2") || !strings.Contains(line, "elapsed=1m30s") {
+		t.Errorf("outcome line = %q, want 2 attempts and the request's 1m30s", line)
+	}
+}
+
+func TestExtractJSONReasksCleanlyWithoutReasoningWhenTruncatedAtLengthCap(t *testing.T) {
+	truncatedLoop := turn{
+		content: `{"findings":[{"path":"a.go","title":"cut off mid-stream`,
+		finish:  llms.FinishReasonLength,
+	}
+	fake := newFakeLLM(truncatedLoop, turn{content: validJSON})
+	client := newTestClient(fake, config.StructuredJSON)
+
+	got, err := Extract[result](context.Background(), client,
+		[]llms.Message{{Role: llms.RoleUser, Content: "review this"}},
+		llms.WithMaxTokens(8192), llms.WithTemperature(0))
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	assertOneFinding(t, got)
+	if fake.callCount() != 2 {
+		t.Fatalf("calls = %d, want 2", fake.callCount())
+	}
+
+	retry := fake.call(1)
+	if len(retry.messages) != len(fake.call(0).messages) {
+		t.Errorf("truncated retry echoed bad output into context: got %d messages, want %d",
+			len(retry.messages), len(fake.call(0).messages))
+	}
+	for _, m := range retry.messages {
+		if m.Role == llms.RoleAssistant {
+			t.Errorf("truncated retry must not replay truncated assistant content: %q", m.Content)
+		}
+	}
+	if retry.opts.Reasoning == nil || retry.opts.Reasoning.Enabled == nil || *retry.opts.Reasoning.Enabled {
+		t.Errorf("truncated retry must disable reasoning, got %+v", retry.opts.Reasoning)
+	}
+	if retry.opts.MaxTokens == nil || *retry.opts.MaxTokens != creditCappedMaxTokens {
+		t.Errorf("truncated retry max_tokens = %v, want %d", retry.opts.MaxTokens, creditCappedMaxTokens)
+	}
+	if retry.opts.Temperature == nil || *retry.opts.Temperature != runawayRetryTemperature {
+		t.Errorf("truncated retry temperature = %v, want %v", retry.opts.Temperature, runawayRetryTemperature)
+	}
+
+	// If the clean re-ask still fails to produce valid JSON, the error must
+	// remain escalatable so fallback/halving can take over.
+	fakeFail := newFakeLLM(truncatedLoop, turn{content: "still not json"})
+	_, err = Extract[result](context.Background(), newTestClient(fakeFail, config.StructuredJSON), nil)
+	if err == nil {
+		t.Fatal("expected error when truncated clean re-ask also fails")
+	}
+	if !ShouldEscalate(err) {
+		t.Errorf("ShouldEscalate(%v) = false, want true", err)
+	}
+}
+
+func TestExtractJSONNormalRepairClipsOversizedAssistantEcho(t *testing.T) {
+	huge := strings.Repeat("é", maxRepairEchoChars) // multi-byte UTF-8 exceeding byte cap
+	fake := newFakeLLM(
+		turn{content: huge, finish: llms.FinishReasonStop},
+		turn{content: validJSON},
+	)
+	client := newTestClient(fake, config.StructuredJSON)
+
+	got, err := Extract[result](context.Background(), client, nil)
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	assertOneFinding(t, got)
+	repairMsgs := fake.call(1).messages
+	echo := repairMsgs[len(repairMsgs)-2].Content
+	if len(echo) > maxRepairEchoChars {
+		t.Errorf("repair echoed %d bytes, want at most %d", len(echo), maxRepairEchoChars)
+	}
+	if !strings.Contains(echo, "[truncated]") {
+		t.Error("oversized repair echo did not mark truncation")
+	}
+	if !utf8.ValidString(echo) {
+		t.Error("clipRepairEcho split a UTF-8 rune")
+	}
+}
+
+func TestDecodeLenientPreservesReasoningTagsInsideJSONStrings(t *testing.T) {
+	payload := `{"findings":[{"path":"stage3_onpolicy_rlvr.py","line":625,"severity":"warning","title":"unclosed <think> tag in response.find(\"<think>\")"}]}`
+	cases := map[string]string{
+		"raw json with think tag":          payload,
+		"fenced json with think tag":       "```json\n" + payload + "\n```",
+		"preamble plus json with think":    "<think>unbalanced { here</think>\n" + payload,
+		"preamble plus prose plus payload": "<think>checking {</think>\nHere is the review:\n" + payload,
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := decodeLenient[result](in)
+			if err != nil {
+				t.Fatalf("decodeLenient(%s): %v", name, err)
+			}
+			if len(got.Findings) != 1 || !strings.Contains(got.Findings[0].Title, "<think>") {
+				t.Fatalf("got = %+v, want finding preserving <think> in title", got)
+			}
+		})
 	}
 }

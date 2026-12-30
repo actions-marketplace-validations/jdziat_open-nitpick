@@ -44,6 +44,39 @@ func write(t *testing.T, dir, name, body string) {
 	}
 }
 
+func TestLocalGitRejectsInvalidRevisionsBeforeRunning(t *testing.T) {
+	ctx := context.Background()
+	checkout := filepath.Join(t.TempDir(), "absent-checkout")
+	local := NewLocal(checkout, nil)
+	checks := map[string]func(Ref) error{
+		"pull request":  func(ref Ref) error { _, err := local.PullRequest(ctx, ref); return err },
+		"diff":          func(ref Ref) error { _, err := local.Diff(ctx, ref); return err },
+		"base revision": func(ref Ref) error { _, err := local.BaseRevision(ctx, ref); return err },
+		"file content":  func(ref Ref) error { _, err := local.FileContent(ctx, ref, "a.go"); return err },
+		"list dir":      func(ref Ref) error { _, err := local.ListDir(ctx, ref, "."); return err },
+		"snapshot dir":  func(ref Ref) error { _, err := local.ListSnapshotDir(ctx, ref, "."); return err },
+		"checkout diff": func(ref Ref) error { _, err := localDiff(ctx, checkout, ref.Base, ref.Head); return err },
+	}
+	for name, check := range checks {
+		t.Run(name, func(t *testing.T) {
+			for _, ref := range []Ref{
+				{Base: "--invalid-revision", Head: "HEAD"},
+				{Base: "HEAD", Head: "--invalid-revision"},
+				{Head: " \t"},
+			} {
+				if err := check(ref); err == nil || !strings.Contains(err.Error(), "invalid Git revision") {
+					t.Errorf("ref %+v: got %v, want revision validation error", ref, err)
+				}
+			}
+		})
+	}
+	for _, rev := range []string{"", "--invalid-revision", "main\x00", "main\x7f", "main\u00a0"} {
+		if _, err := local.Tree(ctx, rev); err == nil || !strings.Contains(err.Error(), "invalid Git revision") {
+			t.Errorf("Tree(%q) = %v, want revision validation error", rev, err)
+		}
+	}
+}
+
 func TestLocalDiffOfWorkingTree(t *testing.T) {
 	dir := newRepo(t)
 	// An uncommitted edit is exactly what a developer wants reviewed before
@@ -58,6 +91,23 @@ func TestLocalDiffOfWorkingTree(t *testing.T) {
 	}
 	if !bytes.Contains(got, []byte("-\treturn 1")) || !bytes.Contains(got, []byte("+\treturn 2")) {
 		t.Errorf("diff should contain the uncommitted change:\n%s", got)
+	}
+}
+
+func TestLocalDiffForcesStandardPrefixesAgainstGitDiffConfig(t *testing.T) {
+	for _, cfg := range [][]string{{"diff.mnemonicPrefix", "true"}, {"diff.noprefix", "true"}} {
+		t.Run(cfg[0], func(t *testing.T) {
+			dir := newRepo(t)
+			gitIn(t, dir, "config", cfg[0], cfg[1])
+			write(t, dir, "a.go", "package a\n\nfunc F() int {\n\treturn 2\n}\n")
+			got, err := NewLocal(dir, nil).Diff(context.Background(), Ref{})
+			if err != nil {
+				t.Fatalf("Diff: %v", err)
+			}
+			if !bytes.Contains(got, []byte("--- a/a.go")) || !bytes.Contains(got, []byte("+++ b/a.go")) {
+				t.Errorf("diff ignored standard a/ b/ prefixes under %s=%s:\n%s", cfg[0], cfg[1], got)
+			}
+		})
 	}
 }
 

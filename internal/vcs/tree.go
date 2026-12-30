@@ -39,6 +39,11 @@ type Tree struct {
 	// means no ceiling.
 	Budget int
 
+	// Ignore, when set, skips matching paths before they consume Budget or
+	// enter Covered, so ignored files (such as vendor/ or lockfiles) cannot
+	// exhaust a token budget before real source files are reached.
+	Ignore func(string) bool
+
 	// Covered, Unbudgeted and Skipped are filled by Diff: the files in the
 	// review, the files the budget stopped before, and the files left out
 	// for what they are (binary, oversized), each with its reason.
@@ -144,6 +149,11 @@ func (t *Tree) Name() string { return "tree" }
 func (t *Tree) PullRequest(ctx context.Context, ref Ref) (*PullRequest, error) {
 	pr, err := t.Local.PullRequest(ctx, ref)
 	if err != nil {
+		// A cancelled context fails the HEAD probe too, and that is not an
+		// unborn repository.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		// A tree review reads files, not history: a repository with no
 		// commits yet still lists its files, and the review never needs
 		// a SHA.
@@ -200,6 +210,14 @@ func (t *Tree) Diff(ctx context.Context, ref Ref) ([]byte, error) {
 	var out bytes.Buffer
 	captured := map[string][]byte{}
 	capture := t.Capture && t.Snapshot == nil
+	var root *os.Root
+	if t.Snapshot == nil && t.MaxBytes > 0 {
+		root, err = os.OpenRoot(t.Dir)
+		if err != nil {
+			return nil, fmt.Errorf("open repository root: %w", err)
+		}
+		defer func() { _ = root.Close() }()
+	}
 	spent := 0
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
@@ -208,13 +226,16 @@ func (t *Tree) Diff(ctx context.Context, ref Ref) ([]byte, error) {
 		if !t.wanted(name) {
 			continue
 		}
+		if t.Ignore != nil && t.Ignore(name) {
+			continue
+		}
 		if t.Budget > 0 && spent >= t.Budget {
 			t.Unbudgeted = append(t.Unbudgeted, name)
 			continue
 		}
 		// Avoid loading oversized files from disk; snapshot bytes are already held.
-		if t.Snapshot == nil {
-			if info, err := os.Stat(filepath.Join(t.Dir, filepath.FromSlash(name))); err == nil && t.MaxBytes > 0 && info.Size() > int64(t.MaxBytes) {
+		if root != nil {
+			if info, err := root.Lstat(filepath.FromSlash(name)); err == nil && info.Mode().IsRegular() && info.Size() > int64(t.MaxBytes) {
 				reason := fmt.Sprintf("larger than %d bytes", t.MaxBytes)
 				if prefix, err := t.readContainedLimit(name, 4096); err == nil && bytes.ContainsRune(prefix, 0) {
 					reason = "binary"

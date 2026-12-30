@@ -29,7 +29,7 @@ const (
 // comment event runs in the BASE repository holding the repository's model
 // credential, whoever wrote the comment. On a public repository an open list
 // means every account on the forge can spend the maintainer's money, one
-// "@open-nitpick explain this" at a time, and nothing about a per-answer size cap
+// "@nitpick-review explain this" at a time, and nothing about a per-answer size cap
 // bounds a total whose multiplier is the number of strangers.
 //
 // CONTRIBUTOR is deliberately absent. It means "has a merged commit", which is
@@ -61,6 +61,74 @@ type Respond struct {
 	// Fix bounds who may ask for a finding to be APPLIED, which is a write to
 	// the repository rather than an answer in a thread.
 	Fix FixRespond `yaml:"fix"`
+
+	// Dismiss bounds who may close a finding as settled, which is a statement
+	// about the code rather than a request for work.
+	Dismiss DismissRespond `yaml:"dismiss"`
+}
+
+// DismissAuthority names whose word closes a finding.
+type DismissAuthority string
+
+// The two authorities.
+const (
+	// AuthorityCodeowners lets the owners of the finding's path close it, and
+	// the pull request's author unless AllowAuthor says otherwise. A path no
+	// CODEOWNERS rule covers, or a repository with no CODEOWNERS, falls back
+	// to review.respond.from, so turning this on never leaves a finding that
+	// nobody may close. It is the default, so an install upgrading from a
+	// release without this key sees replies from non-owners stop closing
+	// findings in a repository that has CODEOWNERS, and a team owner needs a
+	// token with read:org; AuthorityAssociation keeps the old behaviour.
+	AuthorityCodeowners DismissAuthority = "codeowners"
+
+	// AuthorityAssociation lets anyone review.respond.from admits close any
+	// finding, which is what every release before this key did.
+	AuthorityAssociation DismissAuthority = "association"
+)
+
+// DismissRespond bounds who may close a finding.
+//
+// Separate from From because From answers "may this person spend my model
+// credit" and a dismissal answers a different question: a collaborator with no
+// stake in a file can say its finding is fine, and the finding stays quiet on
+// every later push. The statement is only worth something when the person
+// making it is answerable for the code.
+type DismissRespond struct {
+	// Authority picks whose reply or resolve command closes a finding. Empty
+	// means codeowners.
+	Authority DismissAuthority `yaml:"authority"`
+
+	// AllowAuthor lets the pull request's author close findings on their own
+	// change. Unset means on: the author is who the findings are for, and a
+	// reviewer that argues with them about whether they may answer it has
+	// made itself an adversary. Turn it off where the author should not grade
+	// their own work.
+	AllowAuthor *bool `yaml:"allow_author"`
+}
+
+// EffectiveAuthority resolves the default.
+func (d DismissRespond) EffectiveAuthority() DismissAuthority {
+	if d.Authority == "" {
+		return AuthorityCodeowners
+	}
+	return d.Authority
+}
+
+// AllowAuthorOn resolves allow_author, which is on when unset. Named for the
+// shape the configuration reference reads a shipped default from.
+func (d DismissRespond) AllowAuthorOn() bool { return d.AllowAuthor == nil || *d.AllowAuthor }
+
+// AuthorMayDismiss reports whether the pull request's author may close
+// findings on their own change.
+func (d DismissRespond) AuthorMayDismiss() bool { return d.AllowAuthorOn() }
+
+func (d DismissRespond) validate() []error {
+	switch d.EffectiveAuthority() {
+	case AuthorityCodeowners, AuthorityAssociation:
+		return nil
+	}
+	return []error{fmt.Errorf("review.respond.dismiss.authority %q is not codeowners or association", d.Authority)}
 }
 
 // RepliesEnabled reports whether a reply under a finding is read.
@@ -186,6 +254,7 @@ func (r Respond) validate() []error {
 	if r.MaxPerPullRequest < 0 {
 		errs = append(errs, fmt.Errorf("review.respond.max_per_pull_request cannot be negative"))
 	}
+	errs = append(errs, r.Dismiss.validate()...)
 
 	return errs
 }
@@ -222,4 +291,66 @@ func (r Review) validateSummaryStyle() []error {
 	}
 	return []error{fmt.Errorf("review.summary_style %q is not %s or %s",
 		r.SummaryStyle, SummaryReceipt, SummaryProse)}
+}
+
+// ThreadStyle chooses where a review's summary lives on the pull request.
+type ThreadStyle string
+
+// The two thread styles.
+const (
+	// ThreadReview posts the summary as the body of the review that carries the
+	// inline comments: one notification, resolved as a unit. It is the default
+	// because it is the only shape GitHub lets findings and summary share.
+	ThreadReview ThreadStyle = "review"
+
+	// ThreadSticky keeps one pull request comment that later rounds edit in
+	// place, so the status stays at one address. The inline comments are still
+	// posted as a review.
+	ThreadSticky ThreadStyle = "sticky"
+)
+
+// EffectiveThread resolves the default.
+func (r Review) EffectiveThread() ThreadStyle {
+	if r.Thread == "" {
+		return ThreadReview
+	}
+	return r.Thread
+}
+
+// validateThread checks the style names one of the two.
+func (r Review) validateThread() []error {
+	switch r.EffectiveThread() {
+	case ThreadReview, ThreadSticky:
+		return nil
+	}
+	return []error{fmt.Errorf("review.thread %q is not %s or %s",
+		r.Thread, ThreadReview, ThreadSticky)}
+}
+
+// FindingIndexEnabled reports whether the summary lists the inline findings.
+func (r Review) FindingIndexEnabled() bool { return r.FindingIndex == nil || *r.FindingIndex }
+
+// PublishedImagesURL is where the badge images of this release are served from.
+// The version in the path is the set's own, so an old comment keeps the drawing
+// it was posted with.
+const PublishedImagesURL = "https://nitpick-oss.github.io/nitpick/assets/review/v1"
+
+// EffectiveImagesURL resolves the default.
+func (r Review) EffectiveImagesURL() string {
+	if u := strings.TrimRight(strings.TrimSpace(r.ImagesURL), "/"); u != "" {
+		return u
+	}
+	return PublishedImagesURL
+}
+
+// validateImages checks the address is one a browser will load an image from.
+// A plain http address is refused: GitHub proxies images over https, and an
+// http one is blocked as mixed content or silently upgraded to a host that does
+// not serve it.
+func (r Review) validateImages() []error {
+	u := strings.TrimSpace(r.ImagesURL)
+	if u == "" || strings.HasPrefix(u, "https://") {
+		return nil
+	}
+	return []error{fmt.Errorf("review.images_url %q must start with https://", r.ImagesURL)}
 }

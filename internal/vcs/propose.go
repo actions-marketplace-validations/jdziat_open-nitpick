@@ -38,14 +38,51 @@ var branchPattern = regexp.MustCompile(`^nitpick/fix/[a-z0-9][a-z0-9._-]*$`)
 // configuration is the one a bot should least be writing to: both decide what
 // runs and under what policy, and internal/config/basepolicy.go exists because
 // a change may not supply the policy it is reviewed under.
-func denied(p string) bool {
-	switch {
-	case strings.HasPrefix(p, ".github/"), p == ".github":
-		return true
-	case p == ".nitpick.yaml":
-		return true
+func denied(p string) bool { return DeniedPath(p) }
+
+// deniedPatterns are paths no proposal may write. Each is matched against every
+// component of a path, in any case, so ".env" refuses config/.env and ".GitHub" refuses
+// what ".github" does. A pattern with a slash is matched against the path and every
+// directory above it. They decide what runs, what is trusted, or what holds a secret.
+var deniedPatterns = []string{
+	".github", ".git", ".gitmodules", ".gitattributes", ".githooks", ".husky", ".nitpick.yaml", ".nitpick",
+	"codeowners", "action.yml", "action.yaml", "makefile", "agents.md", "claude.md", "scripts",
+	".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.tfvars", "id_rsa*", "id_ed25519*", "id_ecdsa*", "credentials*", ".aws",
+	".npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc", ".netrc", ".dockercfg", ".docker",
+	"go.sum", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "pipfile.lock", "gemfile.lock", "composer.lock",
+}
+
+// DeniedPath reports whether a proposal may not write the path, whoever asked for it.
+func DeniedPath(p string) bool { return DeniedPathBy(p, nil) }
+
+// DeniedPathBy is DeniedPath with more patterns, which an operator adds.
+func DeniedPathBy(p string, extra []string) bool {
+	lower := strings.ToLower(path.Clean(p))
+	for _, pattern := range append(append([]string(nil), deniedPatterns...), extra...) {
+		if matchesDenied(strings.ToLower(path.Clean(pattern)), lower) {
+			return true
+		}
 	}
-	return strings.HasPrefix(p, ".git/") || p == ".git"
+	return false
+}
+
+func matchesDenied(pattern, p string) bool {
+	// "config/" names the directory, as an operator writes it.
+	pattern = strings.TrimSuffix(pattern, "/")
+	if strings.Contains(pattern, "/") {
+		for prefix := p; prefix != "." && prefix != "/" && prefix != ""; prefix = path.Dir(prefix) {
+			if ok, _ := path.Match(pattern, prefix); ok {
+				return true
+			}
+		}
+		return false
+	}
+	for _, part := range strings.Split(p, "/") {
+		if ok, _ := path.Match(pattern, part); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // cleanPath normalizes a repository-relative path, or reports why it is not one.
@@ -100,6 +137,10 @@ func (g *GitHub) ProposeChange(ctx context.Context, ref Ref, p Proposal) (*Propo
 	pr, err := g.PullRequest(ctx, ref)
 	if err != nil {
 		return nil, err
+	}
+
+	if pr.Closed || strings.HasPrefix(pr.HeadRef, "nitpick/fix/") {
+		return nil, fmt.Errorf("github: %w: %s is closed or already a nitpick fix", ErrForbidden, ref)
 	}
 
 	// A pull request from a fork is refused HERE and not only by the workflow.
@@ -317,6 +358,18 @@ func (g *GitHub) treeModes(ctx context.Context, ref Ref, treeSHA string) (map[st
 	return out, nil
 }
 
+// AuthenticatedUser resolves the identity belonging to the API credential.
+func (g *GitHub) AuthenticatedUser(ctx context.Context) (string, error) {
+	u, _, err := g.client.Users.Get(ctx, "")
+	if err != nil {
+		return "", fmt.Errorf("authenticated GitHub operator: %w", err)
+	}
+	if u.GetLogin() == "" {
+		return "", fmt.Errorf("GitHub returned no authenticated operator")
+	}
+	return u.GetLogin(), nil
+}
+
 // Permission reports what login may do to the repository.
 func (g *GitHub) Permission(ctx context.Context, ref Ref, login string) (string, error) {
 	if err := validateRef(ref); err != nil {
@@ -335,4 +388,26 @@ func short(sha string) string {
 		return sha[:7]
 	}
 	return sha
+}
+
+// FixBranches lists the branches an earlier proposal made for a pull request, by name.
+// They are the record of how many fix pull requests this tool has opened for it, since
+// a proposal's branch is derived from the pull request number.
+func (g *GitHub) FixBranches(ctx context.Context, ref Ref) ([]string, error) {
+	prefix := fmt.Sprintf("heads/nitpick/fix/%d-", ref.Number)
+	var out []string
+	opts := &github.ReferenceListOptions{Ref: prefix, ListOptions: github.ListOptions{PerPage: 100}}
+	for {
+		refs, resp, err := g.client.Git.ListMatchingRefs(ctx, ref.Owner, ref.Repo, opts)
+		if err != nil {
+			return nil, fmt.Errorf("github: list the fix branches: %w", err)
+		}
+		for _, r := range refs {
+			out = append(out, strings.TrimPrefix(r.GetRef(), "refs/heads/"))
+		}
+		if resp == nil || resp.NextPage == 0 {
+			return out, nil
+		}
+		opts.Page = resp.NextPage
+	}
 }

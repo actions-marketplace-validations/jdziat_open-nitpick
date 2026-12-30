@@ -6,10 +6,10 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/converse"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/converse"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // threadReader is the part of the forge a reply lookup needs.
@@ -71,6 +71,9 @@ func runReply(ctx context.Context, gh *vcs.GitHub, policy *config.Config, ref vc
 		return err
 	}
 	client.SetLogger(log)
+	if err := attachClientTracer(client, policy.Observability, log); err != nil {
+		return err
+	}
 	pr, err := gh.PullRequest(ctx, ref)
 	if err != nil {
 		return err

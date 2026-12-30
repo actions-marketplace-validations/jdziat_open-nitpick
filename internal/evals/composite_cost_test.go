@@ -6,8 +6,8 @@ import (
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/llm"
 )
 
 // meteredClient returns a client speaking through stub, already metered, so a
@@ -114,7 +114,7 @@ func TestCompositeMeteringKeepsTheReviewerSpend(t *testing.T) {
 	// Stubs go in before the meters, the order runOne uses: a meter wraps
 	// whatever the client held when it was installed.
 	stub := &meterStub{usage: llms.Usage{PromptTokens: 1000, CompletionTokens: 200}}
-	roles.Each(func(c *llm.Client) { c.LLM = stub })
+	roles.Each(func(c *llm.Client) { *c = *llm.NewClientForTest(stub, c.Spec) })
 
 	meters := map[*llm.Client]*Meter{}
 	roles.Each(func(c *llm.Client) { meters[c] = MeterClient(c) })

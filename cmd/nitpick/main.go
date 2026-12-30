@@ -13,7 +13,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // version is set at build time via -ldflags.
@@ -25,6 +25,7 @@ const (
 	exitOK       = 0
 	exitFindings = 1
 	exitError    = 2
+	exitLimit    = 3
 	exitUsage    = 64
 )
 
@@ -36,6 +37,7 @@ func run() int {
 	// The version the linker set, where a message about what this build knows
 	// can reach it. internal/config cannot see a package main variable.
 	config.Version = version
+	removeStaleUpgrade()
 
 	if len(os.Args) < 2 {
 		usage()
@@ -46,6 +48,9 @@ func run() int {
 	// leaving them to run to completion.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Deferred after stop, so it runs first on the way out of run and the
+	// spans of an interrupted review still leave.
+	defer flushTraces()
 
 	var err error
 	switch cmd := os.Args[1]; cmd {
@@ -53,6 +58,10 @@ func run() int {
 		err = runReview(ctx, os.Args[2:])
 	case "fast-review":
 		err = runFastReview(ctx, os.Args[2:])
+	case "deep-review":
+		err = runDeepReview(ctx, os.Args[2:])
+	case "swarm-review":
+		err = runSwarmReview(ctx, os.Args[2:])
 	case "full-review":
 		err = runFullReview(ctx, os.Args[2:])
 	case "repo-score":
@@ -71,22 +80,38 @@ func run() int {
 		err = runSecurity(ctx, os.Args[2:])
 	case "respond":
 		err = runRespond(ctx, os.Args[2:])
+	case "autofix":
+		err = runAutofix(ctx, os.Args[2:])
 	case "mcp":
 		err = runMCP(ctx, os.Args[2:])
 	case "auth":
 		err = runAuth(os.Args[2:], os.Stdin, os.Stdout)
+	case "login":
+		err = runLogin(ctx, os.Args[2:])
+	case "logout":
+		err = runLogout(os.Args[2:])
+	case "observability":
+		err = runObservability(ctx, os.Args[2:])
+	case "gateway":
+		err = runGateway(ctx, os.Args[2:])
+	case "upgrade":
+		err = runUpgrade(ctx, os.Args[2:], os.Stdout)
 	case "setup":
 		err = runSetup(os.Args[2:], os.Stdin, os.Stdout)
 	case "init":
 		err = runInit(ctx, os.Args[2:], os.Stdout)
 	case "explain-config":
 		err = runExplainConfig(os.Args[2:])
+	case "doctor":
+		err = runDoctor(ctx, os.Args[2:])
 	case "linters":
 		err = runLinters()
 	case "providers":
 		err = runProviders()
 	case "knowledge-index":
 		err = runKnowledgeIndex(ctx, os.Args[2:], os.Stdout)
+	case "learn":
+		err = runLearnings(ctx, os.Args[2:], os.Stdout)
 	case "config-reference":
 		err = runConfigRef(os.Args[2:], os.Stdout)
 	case "version", "--version", "-v":
@@ -101,6 +126,13 @@ func run() int {
 		return exitUsage
 	}
 
+	return exitStatus(err)
+}
+
+// exitStatus maps a finished command's error to the process exit status. It is
+// a function so the contract callers script against can be tested without
+// running a command.
+func exitStatus(err error) int {
 	switch {
 	case err == nil:
 		return exitOK
@@ -111,6 +143,10 @@ func run() int {
 	case errors.Is(err, errFindings):
 		// The findings themselves were already reported.
 		return exitFindings
+	case errors.Is(err, errRoundLimit):
+		// Distinct from findings and from error, so a loop can tell "stop,
+		// the budget of rounds is spent" from both.
+		return exitLimit
 	case errors.Is(err, context.Canceled):
 		fmt.Fprintln(os.Stderr, "cancelled")
 		return exitError
@@ -119,6 +155,9 @@ func run() int {
 		return exitError
 	}
 }
+
+// errRoundLimit signals that review.max_rounds was reached and no model ran.
+var errRoundLimit = errors.New("the review round limit is reached")
 
 // errFindings signals that the review succeeded but found gating issues.
 var errFindings = errors.New("findings at or above the configured threshold")
@@ -134,8 +173,10 @@ func usage() {
 	fmt.Fprint(os.Stderr, `nitpick: self-hosted, model-agnostic pull request review
 
 Usage:
-  nitpick review [flags]           Review a change
+  nitpick review [flags]           Review a change with an agent that reads the repository (general, 6 turns)
   nitpick fast-review [flags]      Review changed diffs in parallel and show the top ten findings
+  nitpick deep-review [flags]      Review a change with general and security agents over up to 10 turns
+  nitpick swarm-review [flags]     Review a change with peer agents coordinating over a shared message board
   nitpick full-review [flags] [path...]
                                    Review the whole tree, or the paths given, with a remediation plan
   nitpick repo-score [flags] [path...]
@@ -143,19 +184,31 @@ Usage:
   nitpick repo-standards [flags]   Measure repository conventions and enforce them with linters
   nitpick commits [flags]          Validate commit subjects against accepted policy
   nitpick improve [flags]          The wider pass: the classes a normal review filters out
+  nitpick autofix [flags]        fix published findings without being asked, when review.autofix is on
   nitpick slop [flags] [path...]   AI slop only: the tells without a model, the model's slop rules, a score, and fixes
   nitpick security [flags] [path...]
                                    Security scan: required scanners (osv, gitleaks, …), optional model, roster proves completeness
-  nitpick respond [flags]          Answer an @open-nitpick comment on a pull request (review again, resolve, or a question)
+  nitpick respond [flags]          Answer an @nitpick-review comment on a pull request (review again, resolve, or a question)
   nitpick mcp [flags]              Serve the review tools to an agent session over the Model Context Protocol (stdio)
   nitpick mcp install <client>     Register that server with an agent client (claude-code, cursor, opencode, codex, ...)
   nitpick setup [flags]            Register the MCP server with every agent client found here (claude-code, codex, opencode, ...)
   nitpick init [flags]             Write a .nitpick.yaml for this repository
   nitpick auth set <provider>      Store a provider credential in the OS keystore
+  nitpick login -url <server>      Sign this machine in to a nitpick server, then review uses its notary and insights
+  nitpick login workflow [flags]   Write a GitHub workflow that uses the same server
+  nitpick observability enable|status|disable
+                                   Send a trace of each review to an Investigation server
+  nitpick gateway status           Show your spend against the server's caps and the models you may call
+  nitpick gateway request          Ask an administrator for more room in a budget
+  nitpick logout [flags]           Forget the sign-in
   nitpick explain-config [flags]   Show the resolved configuration and prompts
+  nitpick doctor [flags]           Check config, server health, sign-in, gateway budgets, credentials, and tracing
   nitpick providers                List available model providers
+  nitpick learn draft|accept [flags]
+                                   Propose and individually accept repository references; activation requires trusted-base policy
   nitpick linters                  List the deterministic analyzers and how each is configured
   nitpick config-reference         Print every configuration key, its type and its default
+  nitpick upgrade [flags]          Replace this binary with the latest release, verified against its checksum and signature
   nitpick version                  Print the version
 
 Run "nitpick <command> -h" for a command's flags.

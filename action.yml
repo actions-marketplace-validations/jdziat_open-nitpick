@@ -1,6 +1,6 @@
-name: open-nitpick
+name: nitpick
 description: Self-hosted, model-agnostic pull request review.
-author: open-nitpick contributors
+author: nitpick contributors
 
 branding:
   icon: check-square
@@ -59,6 +59,22 @@ inputs:
       or none. Overrides review.fail_on.
     required: false
 
+  max-rounds:
+    description: >-
+      Stop after this many complete reviews of one pull request: a further run
+      calls no model, lists what is unresolved, sets result to "limit" and
+      exits 3. Overrides review.max_rounds. Empty uses the configuration; 0 is
+      no limit.
+    required: false
+
+  stop-at:
+    description: >-
+      Lowest severity that keeps a series of reviews going: nit, info,
+      warning, error or critical; none turns a configured stop_at off for
+      this run. A run with nothing at or above it left standing sets result
+      to "settled" and exits 0. Overrides review.stop_at.
+    required: false
+
   instruction:
     description: An extra instruction applied to this run only.
     required: false
@@ -83,20 +99,30 @@ inputs:
 
   allow-degraded-triage:
     description: >-
-      When the review finished and only triage failed, publish the findings,
-      apply fail-on to them, and set result to "degraded" instead of exiting
-      2. Any other failed stage, or a file that went unreviewed, is still an
-      error.
+      When the review finished and only triage or the critique failed, publish
+      the findings, apply fail-on to them, and set result to "degraded" instead
+      of exiting 2. Any other failed stage, or a file that went unreviewed, is
+      still an error.
     required: false
     default: "false"
 
+  merge-risk:
+    description: >-
+      Include a merge risk score (0-100), risk gauge graphic, and expandable
+      Risk Details breakdown in the pull request review summary and job summary.
+      Set to "false" to omit the risk card from pull request comments.
+    required: false
+    default: "true"
+
   version:
     description: >-
-      Version of open-nitpick to install: a release tag such as v1.0.0, or
-      latest. The release binary for the runner is downloaded and its checksum
-      verified; when no release matches — or the repository is private and
-      its releases cannot be fetched — the binary is built from the Action's
-      own checkout, which is the ref the workflow named.
+      Version of nitpick to install: a release tag such as v1.0.0, or
+      latest. The release binary for the runner is downloaded, and its checksum
+      and its Sigstore signature are verified against the release workflow at
+      that tag; when no release matches, the signature cannot be verified, or
+      the repository is private and its releases cannot be fetched, the binary
+      is built from the Action's own checkout, which is the ref the workflow
+      named.
     required: false
     default: latest
 
@@ -110,16 +136,177 @@ inputs:
     required: false
     default: ""
 
+  lsp-cache:
+    description: >-
+      Cache the built-in LSP's per-blob AST symbol/import index across
+      GitHub Actions runs so repeated reviews skip re-parsing unchanged files.
+    required: false
+    default: "true"
+
   command:
     description: >-
-      What to run: "review" (the default), "fast-review" for a quick
-      changed-diff pass, or "respond"
+      What to run: "review" (the default: general agent, up to 6 repository-reading
+      turns, plus critique; uses a checkout for grep_repo and analyzers, and reads
+      files via the forge API without one), "fast-review" for a
+      quick changed-diff pass, "deep-review" for both general and security agents
+      over up to 10 turns (about twice the cost of "review"), or "respond"
       answers a comment that mentioned the reviewer, for a workflow on
-      issue_comment and pull_request_review_comment events.
+      issue_comment and pull_request_review_comment events, or "autofix"
+      fixes the findings a review published, without being asked, when
+      review.autofix.enabled is set in the base configuration. It writes a
+      branch, so it needs contents: write and belongs in a workflow of its
+      own.
     required: false
     default: review
   args:
-    description: Additional flags passed verbatim to review and fast-review.
+    description: Additional flags passed verbatim to review, fast-review and deep-review.
+    required: false
+
+  server-url:
+    description: >-
+      Unified nitpick-server base URL (for example https://np.example.com) for
+      notary, insights, and (when gateway is true) the LLM gateway. Specific
+      notary-url, insights-url, or gateway-url inputs override this value.
+    required: false
+  oidc-audience:
+    description: >-
+      Unified GitHub Actions OIDC audience for keyless authentication to
+      nitpick-server (notary, insights, and gateway). The job needs
+      permissions: id-token: write. Not available to pull requests from a fork.
+      Specific *-oidc-audience inputs override this value; static tokens take
+      precedence when set.
+    required: false
+  gateway:
+    description: >-
+      Route model requests through nitpick-server's LLM gateway instead of
+      passing a repository api-key secret. Uses gateway-url or server-url with
+      oidc-audience, gateway-oidc-audience, or gateway-token.
+    required: false
+    default: "false"
+  gateway-url:
+    description: >-
+      Explicit nitpick-server URL for the LLM gateway. Defaults to server-url
+      when gateway is true.
+    required: false
+  gateway-token:
+    description: >-
+      Static gateway token secret (alternative to oidc-audience or
+      gateway-oidc-audience). Pass a secret; never a literal. Exported as
+      NITPICK_GATEWAY_TOKEN only when set.
+    required: false
+  gateway-oidc-audience:
+    description: >-
+      Authenticate to the LLM gateway with the job's GitHub identity token for
+      this audience instead of gateway-token. Defaults to oidc-audience when
+      gateway is enabled. Needs permissions: id-token: write.
+    required: false
+
+  notary-url:
+    description: >-
+      Notary to replay recorded reviews from and record this one to, for
+      example https://np.example.com. A rerun, or a run interrupted partway,
+      then asks the model only for answers the notary does not hold. Needs
+      notary-token or notary-oidc-audience. Applies to review, fast-review and
+      deep-review. See docs/notary.md.
+    required: false
+  notary-token:
+    description: >-
+      Token for the notary, from the server's Tokens page. Pass a secret; never
+      a literal. It is exported as NITPICK_NOTARY_TOKEN only when set, so a
+      token already in the job environment is left alone. A pull request from
+      a fork has no secrets: the run then goes ahead without the notary.
+    required: false
+  notary-oidc-audience:
+    description: >-
+      Authenticate to the notary with the job's GitHub identity token for this
+      audience instead of a token. The job needs permissions: id-token: write.
+      Not available to a pull request from a fork. Used only when no token is
+      set.
+    required: false
+  require-notary:
+    description: >-
+      Label the review UNOFFICIAL and do not post it unless a notary kept its
+      record. Without notary-url this withholds every review, which is the
+      point of it.
+    required: false
+    default: "false"
+  fresh:
+    description: >-
+      Clear the notary's record for these inputs and review again. It spends the
+      model calls the record saved, so use it on a manual run and not on every
+      push. Needs notary-url.
+    required: false
+    default: "false"
+  clear-by:
+    description: >-
+      Name kept in the record's history when fresh clears it. Defaults to the
+      token's name. Needs notary-url.
+    required: false
+
+  insights-url:
+    description: >-
+      nitpick-server URL to report this review's findings to, so it can track
+      where bugs concentrate over time. Needs insights-token or
+      insights-oidc-audience (or oidc-audience). A failure to report is a
+      warning and never fails the review. See docs/insights.md.
+    required: false
+  insights-token:
+    description: >-
+      Write token for the insights component. Pass a secret; never a literal.
+      A pull request from a fork has no secrets: the run then reports nothing.
+    required: false
+  insights-oidc-audience:
+    description: >-
+      Authenticate to insights with the job's GitHub identity token for this
+      audience instead of insights-token. Defaults to oidc-audience when
+      server-url or insights-url is set. Needs permissions: id-token: write.
+    required: false
+  insights-repo:
+    description: >-
+      Repository name to report under. Defaults to the pull request's, then
+      GITHUB_REPOSITORY. Needs insights-url.
+    required: false
+
+  observability-exporter:
+    description: >-
+      Export a trace of the run, with its stages and every model request, to
+      "otlp" (any OpenTelemetry collector that takes OTLP over HTTP) or
+      "langfuse". Empty exports nothing. With capture content on, the prompts
+      (the diff and files sent to the model) and the answers go to the
+      collector, secrets redacted. See docs/observability.md.
+    required: false
+  observability-endpoint:
+    description: >-
+      Collector base URL for the otlp exporter, for example
+      http://collector:4318. Spans go to <endpoint>/v1/traces.
+    required: false
+  observability-headers:
+    description: >-
+      Headers for the otlp exporter, as key=value pairs separated by commas.
+      Usually carries a credential: pass a secret; never a literal.
+    required: false
+  langfuse-host:
+    description: Langfuse base URL. Defaults to https://cloud.langfuse.com.
+    required: false
+  langfuse-public-key:
+    description: Langfuse project public key. Pass a secret.
+    required: false
+  langfuse-secret-key:
+    description: Langfuse project secret key. Pass a secret; never a literal.
+    required: false
+  observability-capture-content:
+    description: >-
+      Set to "false" to send metadata only: model, tokens, cost and timing, no
+      prompt text and no answers. Empty keeps the default, which sends content.
+    required: false
+  observability-sample-ratio:
+    description: >-
+      Fraction of runs exported, from 0 to 1. A run is kept or dropped whole.
+      Empty exports every run.
+    required: false
+  observability-service-name:
+    description: >-
+      The service.name your backend groups traces under. Defaults to nitpick.
     required: false
 
 outputs:
@@ -127,10 +314,19 @@ outputs:
     description: >-
       One of "clean" (no findings at or above fail-on), "findings" (the gate
       was tripped), "skipped" (a draft, with skip-drafts), "degraded"
-      (findings published but triage did not run, with allow-degraded-triage),
-      or "error" (the review could not run). Distinguishing the last is the
-      point: a broken reviewer must not read as a passing one.
+      (findings published but triage or the critique did not run, with
+      allow-degraded-triage),
+      "settled" (findings remain, all below stop-at), "limit" (max-rounds
+      reached, no model called), or "error" (the review could not run).
+      Distinguishing the last is the point: a broken reviewer must not read
+      as a passing one.
     value: ${{ steps.review.outputs.result }}
+
+  round:
+    description: >-
+      This run's number in the series of reviews of the pull request. Set
+      only when max-rounds or stop-at is on.
+    value: ${{ steps.review.outputs.round }}
 
   findings:
     description: Number of findings published.
@@ -173,7 +369,9 @@ outputs:
       Whether the selected policy's required assessment completed. Ordinary
       reviews require every planned file and stage; the engineering profile
       uses practices.required and reports optional failures separately.
-      False sets result to "error" and exits 2 regardless of fail-on.
+      False sets result to "error" and exits 2 regardless of fail-on, except
+      for result "limit": a run stopped by max-rounds read nothing, so it is
+      not complete, and it exits 3.
     value: ${{ steps.review.outputs.complete }}
 
   failed_stages:
@@ -183,17 +381,66 @@ outputs:
       complete and the practice report to determine policy satisfaction.
     value: ${{ steps.review.outputs.failed_stages }}
 
+  merge_risk_score:
+    description: >-
+      Deterministic 0-100 merge risk score derived from finding severity,
+      high-impact classes (security, concurrency, resource), blocking policy
+      violations, change surface, and review coverage. Empty when skipped.
+    value: ${{ steps.review.outputs.merge_risk_score }}
+
+  merge_risk_level:
+    description: >-
+      Merge risk tier corresponding to merge_risk_score: low, moderate, high,
+      critical, incomplete (when review coverage did not finish), or unknown.
+    value: ${{ steps.review.outputs.merge_risk_level }}
+
 runs:
   using: composite
   steps:
-    - name: Install open-nitpick
-      id: install
+    - name: Resolve the nitpick release
+      id: resolve
       shell: bash
       env:
         VERSION: ${{ inputs.version }}
         GH_TOKEN: ${{ inputs.github-token }}
-        REPO: jdziat/open-nitpick
-        API: ${{ github.api_url }}
+        REPO: nitpick-oss/nitpick
+      run: |
+        set -euo pipefail
+        version="$VERSION"
+        if [ "$version" = "latest" ]; then
+          # Releases live on github.com even when the workflow runs on GHES.
+          version="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
+            | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1 || true)"
+        fi
+        # The tag goes into the download URL and into the signing identity the
+        # binary is checked against, so "latest" is resolved first and anything
+        # that is not a release version is not downloaded at all.
+        if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+          if [ -n "$version" ]; then
+            echo "::warning::nitpick: the requested version is not a release tag; building from source instead"
+          fi
+          version=""
+        fi
+        echo "tag=$version" >> "$GITHUB_OUTPUT"
+        if command -v cosign >/dev/null 2>&1; then
+          echo "cosign=present" >> "$GITHUB_OUTPUT"
+        fi
+
+    # The pin release.yml signs with. A failed install is not fatal: without
+    # cosign the next step refuses the download and the Action builds from its
+    # own checkout.
+    - name: Install cosign
+      if: steps.resolve.outputs.tag != '' && steps.resolve.outputs.cosign != 'present'
+      continue-on-error: true
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v3.10.1
+
+    - name: Install nitpick
+      id: install
+      shell: bash
+      env:
+        TAG: ${{ steps.resolve.outputs.tag }}
+        REPO: nitpick-oss/nitpick
       run: |
         set -euo pipefail
         bin="$RUNNER_TEMP/nitpick-bin"
@@ -206,40 +453,51 @@ runs:
           aarch64|arm64) arch=arm64 ;;
         esac
 
-        version="$VERSION"
-        if [ "$version" = "latest" ]; then
-          # Releases live on github.com even when the workflow runs on GHES.
-          version="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
-            | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1 || true)"
-        fi
-
-        if [ -n "$version" ]; then
-          asset="nitpick_${version}_${os}_${arch}"
-          base="https://github.com/$REPO/releases/download/$version"
-          if curl -fsSL -o "$bin/nitpick" "$base/$asset" && curl -fsSL -o "$bin/checksums.txt" "$base/checksums.txt"; then
-            expected="$(grep " $asset\$" "$bin/checksums.txt" | awk '{print $1}')"
+        # checksums.txt is published beside the binary, so it catches a corrupt
+        # download and not a replaced release. The Sigstore bundle is what ties
+        # the binary to release.yml running on this exact tag, and a binary
+        # that cannot be tied to it is never put on PATH.
+        if [ -n "$TAG" ]; then
+          asset="nitpick_${TAG}_${os}_${arch}"
+          base="https://github.com/$REPO/releases/download/$TAG"
+          identity="https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG"
+          if ! command -v cosign >/dev/null 2>&1; then
+            echo "::warning::nitpick: cosign is not available, so the release signature cannot be checked; building from source instead"
+          elif curl -fsSL -o "$bin/nitpick" "$base/$asset" \
+            && curl -fsSL -o "$bin/checksums.txt" "$base/checksums.txt" \
+            && curl -fsSL -o "$bin/nitpick.sigstore.json" "$base/$asset.sigstore.json"; then
+            expected="$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$bin/checksums.txt" | head -n1)"
             actual="$(sha256sum "$bin/nitpick" | awk '{print $1}')"
-            if [ -n "$expected" ] && [ "$expected" = "$actual" ]; then
+            if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+              echo "::warning::nitpick: checksum mismatch for $asset; building from source instead"
+            elif cosign verify-blob --bundle "$bin/nitpick.sigstore.json" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$bin/nitpick" >/dev/null; then
+              rm -f "$bin/checksums.txt" "$bin/nitpick.sigstore.json"
               chmod +x "$bin/nitpick"
               echo "$bin" >> "$GITHUB_PATH"
-              echo "source=release $version" >> "$GITHUB_OUTPUT"
+              echo "source=release $TAG" >> "$GITHUB_OUTPUT"
               exit 0
+            else
+              echo "::warning::nitpick: the Sigstore signature of $asset did not verify as $identity; building from source instead"
             fi
-            echo "::warning::open-nitpick: checksum mismatch for $asset; building from source instead"
+          else
+            echo "nitpick: no signed release asset $asset could be downloaded; building from source instead"
           fi
+          rm -f "$bin/nitpick" "$bin/checksums.txt" "$bin/nitpick.sigstore.json"
         fi
         echo "source=build" >> "$GITHUB_OUTPUT"
 
     - name: Set up Go
       if: steps.install.outputs.source == 'build'
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: stable
         cache: false
 
     # Private forks may have no reachable release, so build from this checkout.
-    - name: Build open-nitpick from the Action's checkout
+    - name: Build nitpick from the Action's checkout
       if: steps.install.outputs.source == 'build'
       shell: bash
       env:
@@ -251,7 +509,7 @@ runs:
         version="$(git -C "$ACTION_PATH" describe --tags --always 2>/dev/null || echo source)"
         (cd "$ACTION_PATH" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$version" -o "$bin/nitpick" ./cmd/nitpick)
         echo "$bin" >> "$GITHUB_PATH"
-        echo "built open-nitpick $version from $ACTION_PATH"
+        echo "built nitpick $version from $ACTION_PATH"
 
     # The hosted reviewers bring their analyzers; this one runs whatever is
     # on the runner, which on a stock image is nothing. `analyzers` closes
@@ -259,7 +517,7 @@ runs:
     # own release or package index at a pinned version, and put on PATH.
     - name: Decide which analyzers to install
       id: analyzers
-      if: inputs.command == 'review' && inputs.analyzers != ''
+      if: (inputs.command == 'review' || inputs.command == 'deep-review') && inputs.analyzers != ''
       shell: bash
       env:
         WANT: ${{ inputs.analyzers }}
@@ -282,13 +540,14 @@ runs:
               *.py|*.pyi) add ruff; add pylint ;;
               *.sh|*.bash) add shellcheck ;;
               Dockerfile|*/Dockerfile|Dockerfile.*|*.dockerfile) add hadolint ;;
+              .github/workflows/*.yml|.github/workflows/*.yaml) add yamllint; add actionlint; add zizmor ;;
               *.yml|*.yaml) add yamllint ;;
-              .github/workflows/*) add actionlint; add zizmor ;;
               *.tf|*.tfvars) add tflint; add checkov ;;
               *.sql) add sqlfluff ;;
               *.rb|Gemfile|Rakefile) add rubocop; add brakeman ;;
               *.c|*.cc|*.cpp|*.h|*.hpp) add cppcheck ;;
               *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs) add biome ;;
+              *.html|*.htm) add htmlhint ;;
               *.proto) add buf ;;
               *.lua) add luacheck ;;
               Makefile|*.mk) add checkmake ;;
@@ -304,22 +563,22 @@ runs:
 
     - name: Set up Go for analyzers
       if: >-
-        inputs.command == 'review' && inputs.analyzers != '' &&
+        (inputs.command == 'review' || inputs.command == 'deep-review') && inputs.analyzers != '' &&
         contains(steps.analyzers.outputs.want, 'golangci-lint')
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: stable
         cache: false
 
     - name: Cache analyzer binaries
-      if: inputs.command == 'review' && inputs.analyzers != ''
+      if: (inputs.command == 'review' || inputs.command == 'deep-review') && inputs.analyzers != ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.nitpick-analyzers
         key: nitpick-analyzers-${{ runner.os }}-${{ runner.arch }}-v1-${{ steps.analyzers.outputs.key }}
 
     - name: Install analyzers
-      if: inputs.command == 'review' && inputs.analyzers != ''
+      if: (inputs.command == 'review' || inputs.command == 'deep-review') && inputs.analyzers != ''
       shell: bash
       env:
         WANT: ${{ steps.analyzers.outputs.want }}
@@ -352,13 +611,14 @@ runs:
             shellcheck)    have shellcheck || sudo apt-get install -y -q shellcheck >/dev/null ;;
             cppcheck)      have cppcheck   || sudo apt-get install -y -q cppcheck >/dev/null ;;
             luacheck)      have luacheck   || sudo apt-get install -y -q lua-check >/dev/null ;;
-            hadolint)      have hadolint || { fetch "https://github.com/hadolint/hadolint/releases/latest/download/hadolint-$(uname -s)-$(uname -m)" > "$bin/hadolint" && chmod +x "$bin/hadolint"; } ;;
+            hadolint)      have hadolint || { h_arch="$arch"; [ "$h_arch" = amd64 ] && h_arch=x86_64; fetch "https://github.com/hadolint/hadolint/releases/latest/download/hadolint-${os}-${h_arch}" > "$bin/hadolint" && chmod +x "$bin/hadolint"; } ;;
             actionlint)    have actionlint || { bash <(fetch https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) latest "$bin" >/dev/null; } ;;
             gitleaks)      have gitleaks || { v="$(fetch https://api.github.com/repos/gitleaks/gitleaks/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')"; fetch "https://github.com/gitleaks/gitleaks/releases/download/v${v}/gitleaks_${v}_${os}_$( [ "$arch" = amd64 ] && echo x64 || echo "$arch" ).tar.gz" | tar -xz -C "$bin" gitleaks; } ;;
-            tflint)        have tflint || { TFLINT_INSTALL_PATH="$bin" bash <(fetch https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh) >/dev/null; } ;;
+            tflint)        have tflint || { tmp="$(mktemp -d)"; fetch "https://github.com/terraform-linters/tflint/releases/latest/download/tflint_${os}_${arch}.zip" > "$tmp/tflint.zip" && unzip -qo "$tmp/tflint.zip" tflint -d "$bin" && chmod +x "$bin/tflint"; rm -rf "$tmp"; } ;;
             buf)           have buf || { fetch "https://github.com/bufbuild/buf/releases/latest/download/buf-$(uname -s)-$(uname -m)" > "$bin/buf" && chmod +x "$bin/buf"; } ;;
             checkmake)     have checkmake || GOBIN="$bin" go install github.com/checkmake/checkmake/cmd/checkmake@latest ;;
-            dotenv-linter) have dotenv-linter || { fetch https://dotenv-linter.github.io/install.sh | sh -s -- -b "$bin" >/dev/null; } ;;
+            dotenv-linter) have dotenv-linter || { fetch "https://github.com/dotenv-linter/dotenv-linter/releases/latest/download/dotenv-linter-${os}-$(uname -m).tar.gz" | tar -xz -C "$bin" dotenv-linter && chmod +x "$bin/dotenv-linter"; } ;;
+            osv-scanner)   have osv-scanner || { fetch "https://github.com/google/osv-scanner/releases/latest/download/osv-scanner_${os}_${arch}" > "$bin/osv-scanner" && chmod +x "$bin/osv-scanner"; } ;;
             rubocop)       gem_tool rubocop rubocop ;;
             brakeman)      gem_tool brakeman brakeman ;;
             biome)         npm_tool biome @biomejs/biome ;;
@@ -366,15 +626,26 @@ runs:
             htmlhint)      npm_tool htmlhint htmlhint ;;
             markdownlint)  npm_tool markdownlint markdownlint-cli ;;
             "")            ;;
-            *) echo "::warning::open-nitpick: no installer for analyzer '$tool'; install it on the runner yourself" ;;
+            *) echo "::warning::nitpick: no installer for analyzer '$tool'; install it on the runner yourself" ;;
           esac
         done
         for tool in "${tools[@]}"; do
           [ -z "$tool" ] && continue
           bin_name="$tool"; [ "$tool" = psscriptanalyzer ] && bin_name=pwsh
-          if have "$bin_name"; then echo "$tool: $(command -v "$bin_name")"; else echo "::warning::open-nitpick: $tool did not install"; fi
+          if have "$bin_name"; then echo "$tool: $(command -v "$bin_name")"; else echo "::warning::nitpick: $tool did not install"; fi
         done
         exit 0
+
+    - name: Cache built-in LSP index
+      if: >-
+        inputs.lsp-cache == 'true' &&
+        (inputs.command == 'review' || inputs.command == 'deep-review' || inputs.command == 'swarm-review')
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/nitpick-lsp-cache
+        key: nitpick-lsp-v1-${{ runner.os }}-${{ github.repository }}-${{ github.sha }}
+        restore-keys: |
+          nitpick-lsp-v1-${{ runner.os }}-${{ github.repository }}-
 
     - name: Review
       id: review
@@ -384,6 +655,7 @@ runs:
       # into a run block lets an input containing shell metacharacters execute
       # arbitrary commands in this step.
       env:
+        NITPICK_LSP_CACHE_DIR: ${{ inputs.lsp-cache == 'true' && format('{0}/nitpick-lsp-cache', runner.temp) || '' }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
         NITPICK_APP_INSTALLATION_ID: ${{ inputs.app-installation-id }}
         NITPICK_APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
@@ -394,11 +666,44 @@ runs:
         PR_NUMBER: ${{ inputs.pr-number }}
         NITPICK_CONFIG: ${{ inputs.config }}
         NITPICK_FAIL_ON: ${{ inputs.fail-on }}
+        NITPICK_MAX_ROUNDS: ${{ inputs.max-rounds }}
+        NITPICK_STOP_AT: ${{ inputs.stop-at }}
         NITPICK_INSTRUCTION: ${{ inputs.instruction }}
         NITPICK_DRY_RUN: ${{ inputs.dry-run }}
         NITPICK_SKIP_DRAFTS: ${{ inputs.skip-drafts }}
         NITPICK_ALLOW_DEGRADED_TRIAGE: ${{ inputs.allow-degraded-triage }}
+        NITPICK_MERGE_RISK: ${{ inputs.merge-risk }}
         NITPICK_ARGS: ${{ inputs.args }}
+        # Read by scripts/action-server.sh, which turns them into flags and into
+        # the variables internal/config reads. A separate prefix, so an empty
+        # input cannot overwrite a variable the job already set.
+        ACTION_PATH: ${{ github.action_path }}
+        NITPICK_IN_SERVER_URL: ${{ inputs.server-url }}
+        NITPICK_IN_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        NITPICK_IN_GATEWAY: ${{ inputs.gateway }}
+        NITPICK_IN_GATEWAY_URL: ${{ inputs.gateway-url }}
+        NITPICK_IN_GATEWAY_TOKEN: ${{ inputs.gateway-token }}
+        NITPICK_IN_GATEWAY_OIDC_AUDIENCE: ${{ inputs.gateway-oidc-audience }}
+        NITPICK_IN_NOTARY_URL: ${{ inputs.notary-url }}
+        NITPICK_IN_NOTARY_TOKEN: ${{ inputs.notary-token }}
+        NITPICK_IN_NOTARY_OIDC_AUDIENCE: ${{ inputs.notary-oidc-audience }}
+        NITPICK_IN_REQUIRE_NOTARY: ${{ inputs.require-notary }}
+        NITPICK_IN_FRESH: ${{ inputs.fresh }}
+        NITPICK_IN_CLEAR_BY: ${{ inputs.clear-by }}
+        NITPICK_IN_INSIGHTS_URL: ${{ inputs.insights-url }}
+        NITPICK_IN_INSIGHTS_TOKEN: ${{ inputs.insights-token }}
+        NITPICK_IN_INSIGHTS_OIDC_AUDIENCE: ${{ inputs.insights-oidc-audience }}
+        NITPICK_IN_INSIGHTS_REPO: ${{ inputs.insights-repo }}
+        NITPICK_IN_OBS_EXPORTER: ${{ inputs.observability-exporter }}
+        NITPICK_IN_OBS_ENDPOINT: ${{ inputs.observability-endpoint }}
+        NITPICK_IN_OBS_HEADERS: ${{ inputs.observability-headers }}
+        NITPICK_IN_LANGFUSE_HOST: ${{ inputs.langfuse-host }}
+        NITPICK_IN_LANGFUSE_PUBLIC_KEY: ${{ inputs.langfuse-public-key }}
+        NITPICK_IN_LANGFUSE_SECRET_KEY: ${{ inputs.langfuse-secret-key }}
+        NITPICK_IN_OBS_CAPTURE_CONTENT: >-
+          ${{ inputs.observability-capture-content }}
+        NITPICK_IN_OBS_SAMPLE_RATIO: ${{ inputs.observability-sample-ratio }}
+        NITPICK_IN_OBS_SERVICE_NAME: ${{ inputs.observability-service-name }}
         EVENT_NAME: ${{ github.event_name }}
         NITPICK_COMMAND: ${{ inputs.command }}
         EVENT_BEFORE: ${{ github.event.before }}
@@ -417,6 +722,12 @@ runs:
         if [ -n "$NITPICK_FAIL_ON" ]; then
           flags+=(-fail-on "$NITPICK_FAIL_ON")
         fi
+        if [ -n "$NITPICK_MAX_ROUNDS" ]; then
+          flags+=(-max-rounds "$NITPICK_MAX_ROUNDS")
+        fi
+        if [ -n "$NITPICK_STOP_AT" ]; then
+          flags+=(-stop-at "$NITPICK_STOP_AT")
+        fi
         if [ -n "$NITPICK_INSTRUCTION" ]; then
           flags+=(-instruction "$NITPICK_INSTRUCTION")
         fi
@@ -429,6 +740,20 @@ runs:
         if [ "$NITPICK_ALLOW_DEGRADED_TRIAGE" = "true" ]; then
           flags+=(-allow-degraded-triage)
         fi
+        if [ "${NITPICK_MERGE_RISK:-}" = "true" ]; then
+          flags+=(-merge-risk)
+        fi
+
+        # Sourced, not run, so the variables it exports reach the command below.
+        # shellcheck source=scripts/action-server.sh
+        . "$ACTION_PATH/scripts/action-server.sh"
+        for step in action_observability_env action_server_flags; do
+          if ! "$step"; then
+            echo "result=error" >> "$GITHUB_OUTPUT"
+            exit 2
+          fi
+        done
+        flags+=(${server_flags+"${server_flags[@]}"})
 
         if [ "$NITPICK_COMMAND" = "respond" ]; then
           # A comment event: the payload names the pull request and the
@@ -438,11 +763,42 @@ runs:
           if [ -n "$NITPICK_CONFIG" ] && [ -f "$GITHUB_WORKSPACE/$NITPICK_CONFIG" ]; then
             respond+=(-config "$NITPICK_CONFIG")
           fi
+          respond+=(${gateway_flags+"${gateway_flags[@]}"})
           nitpick respond "${respond[@]}"
           status=$?
           set -e
           if [ "$status" -ne 0 ]; then
-            echo "::error::open-nitpick: respond failed (exit $status)"
+            echo "::error::nitpick: respond failed (exit $status)"
+            echo "result=error" >> "$GITHUB_OUTPUT"
+            exit 2
+          fi
+          echo "result=clean" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "$NITPICK_COMMAND" = "autofix" ]; then
+          # A pull request, named by pr-number. The command reads everything
+          # else from the base configuration and the forge.
+          fix=(-repo "$GITHUB_WORKSPACE")
+          conf="$GITHUB_WORKSPACE/$NITPICK_CONFIG"
+          if [ -n "$NITPICK_CONFIG" ] && [ -f "$conf" ]; then
+            fix+=(-config "$NITPICK_CONFIG")
+          fi
+          if [ -z "$PR_NUMBER" ]; then
+            echo "::error::nitpick: autofix needs pr-number"
+            echo "result=error" >> "$GITHUB_OUTPUT"
+            exit 2
+          fi
+          fix+=(-pr "$PR_NUMBER")
+          if [ "$NITPICK_DRY_RUN" = "true" ]; then
+            fix+=(-dry-run)
+          fi
+          fix+=(${gateway_flags+"${gateway_flags[@]}"})
+          set +e
+          nitpick autofix "${fix[@]}"
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error::nitpick: autofix failed (exit $status)"
             echo "result=error" >> "$GITHUB_OUTPUT"
             exit 2
           fi
@@ -450,9 +806,10 @@ runs:
           exit 0
         fi
         case "$NITPICK_COMMAND" in
-          review|fast-review) ;;
-          *) message="command must be review, fast-review, or respond"
-             echo "::error::open-nitpick: $message"
+          review|fast-review|deep-review) ;;
+          *) message="command must be review, fast-review, deep-review,"
+             message+=" respond, or autofix"
+             echo "::error::nitpick: $message"
              echo "result=error" >> "$GITHUB_OUTPUT"
              exit 2 ;;
         esac
@@ -466,7 +823,7 @@ runs:
             ;;
           merge_group)
             if [ -z "$MERGE_BASE" ] || [ -z "$MERGE_HEAD" ]; then
-              echo "::error::open-nitpick: merge_group requires base and head SHAs"
+              echo "::error::nitpick: merge_group requires base and head SHAs"
               echo "result=error" >> "$GITHUB_OUTPUT"
               exit 2
             fi
@@ -478,7 +835,7 @@ runs:
               base="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD~1 2>/dev/null || true)"
             fi
             if [ -z "$base" ]; then
-              echo "::error::open-nitpick: a push with no reachable parent commit cannot be reviewed"
+              echo "::error::nitpick: a push with no reachable parent commit cannot be reviewed"
               echo "result=error" >> "$GITHUB_OUTPUT"
               exit 2
             fi
@@ -487,7 +844,7 @@ runs:
             ;;
           *)
             if [ -z "$PR_NUMBER" ]; then
-              echo "::error::open-nitpick: $EVENT_NAME names no pull request; set the pr-number input"
+              echo "::error::nitpick: $EVENT_NAME names no pull request; set the pr-number input"
               echo "result=error" >> "$GITHUB_OUTPUT"
               exit 2
             fi
@@ -497,7 +854,7 @@ runs:
           flags+=(-pr "$PR_NUMBER")
         fi
         if [ "$IS_FORK" = "true" ]; then
-          echo "::notice::open-nitpick: pull request from a fork; if the token cannot post, the review goes to the job summary"
+          echo "::notice::nitpick: pull request from a fork; if the token cannot post, the review goes to the job summary"
         fi
 
         # Extra args are split on whitespace deliberately; they are an escape
@@ -511,10 +868,11 @@ runs:
         status=$?
         set -e
 
-        # Exit 1 indicates findings; other nonzero exits mean review failed.
+        # Exit 1 indicates findings and 3 that the round limit was reached;
+        # other nonzero exits mean review failed.
         case "$status" in
-          0|1) ;;
-          *) echo "::error::open-nitpick failed to run (exit $status)"
+          0|1|3) ;;
+          *) echo "::error::nitpick failed to run (exit $status)"
              grep -q '^result=' "$GITHUB_OUTPUT" 2>/dev/null || echo "result=error" >> "$GITHUB_OUTPUT" ;;
         esac
         exit "$status"

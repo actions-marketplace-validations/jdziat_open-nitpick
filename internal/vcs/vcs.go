@@ -131,6 +131,9 @@ type PullRequest struct {
 	HeadMessage string
 
 	Draft bool
+
+	// Closed is true for a pull request that was closed or merged.
+	Closed bool
 }
 
 // Comment is one inline review comment.
@@ -164,7 +167,29 @@ type Comment struct {
 	// Class is the finding's class, carried beside the fingerprint so a later
 	// run can match a reworded finding of the same kind at the same place.
 	Class string
+
+	// Severity is the finding's severity, carried so a later run can judge a
+	// thread it did not re-read. Empty omits it from the marker.
+	Severity string
+
+	// Title is the finding's one-line title, used to list the comment in the
+	// review summary. Empty is listed as untitled.
+	Title string
+
+	// Mark is how the finding's severity is shown in the summary's list:
+	// an emoji chip, or an image. Empty falls back to the severity's name.
+	Mark string
 }
+
+// SummaryFooter ends a review summary. When a summary does not place
+// SummaryIndexAnchor, the list of inline findings is added by the provider
+// immediately above this line.
+const SummaryFooter = `<div align="center"><sub>Reviewed by nitpick.</sub></div>`
+
+// SummaryIndexAnchor marks where the forge injects the Findings index table
+// inside a review summary so actionable findings sit directly below the
+// headline verdict and above collapsed technical details.
+const SummaryIndexAnchor = `<!-- open-nitpick:findings-index -->`
 
 // Diff sides for a review comment, matching GitHub's LEFT/right parameter.
 const (
@@ -194,12 +219,46 @@ type Review struct {
 	// Incomplete prevents this run from becoming an incremental baseline.
 	Incomplete bool
 
+	// Round marks a review from a run whose pipeline finished, so it counts
+	// toward review.max_rounds. Unlike Incomplete it does not ask that every
+	// file was covered.
+	Round bool
+
 	// Spend is what this review was estimated to cost, in US dollars, and is
 	// recorded with it for the same reason Head is: a ceiling that covers a
 	// whole pull request has to know what earlier runs already spent. Zero
 	// means nothing was priced, which is the case whenever no ceiling is
 	// configured.
 	Spend float64
+
+	// Sticky asks that the summary live in one pull request comment edited in
+	// place, with the review body reduced to a pointer and its markers. A
+	// provider that cannot do that posts the summary in the review as usual.
+	Sticky bool
+
+	// OmitIndex leaves the list of inline findings out of the summary. The zero
+	// value keeps it, so a review built without this field behaves as before.
+	OmitIndex bool
+
+	// GroupIndex lists the findings under one collapsed row per severity, with counts, in place
+	// of the single table.
+	GroupIndex bool
+
+	// OffDiff are the findings whose evidence is not on a line the forge can comment on. They
+	// have no thread to link to, so the index lists them apart, with their location, to keep
+	// every finding of a review in one place. Empty lists nothing.
+	OffDiff []IndexEntry
+}
+
+// IndexEntry is one finding listed in the summary's index without a thread of its own.
+type IndexEntry struct {
+	Path     string
+	Line     int
+	Title    string
+	Severity string
+
+	// Mark is how the severity is shown, as Comment.Mark is. Empty falls back to the name.
+	Mark string
 }
 
 // DirLister is implemented by providers that can name the entries of a
@@ -245,6 +304,11 @@ type PriorReview struct {
 	// safe direction only for coverage, not for the bill, and the run reports
 	// the total it found so the gap is visible rather than assumed.
 	Spend float64
+
+	// Rounds counts the reviews this tool published from runs that finished.
+	// A run that failed or returned no usable model output publishes no round
+	// marker, so it is not a round.
+	Rounds int
 }
 
 // PriorComment is one inline comment an earlier run published.
@@ -260,10 +324,19 @@ type PriorComment struct {
 	// on the diff.
 	Line int
 
+	// StartLine is the first line of a comment that spans several, which is how a
+	// suggestion replacing more than one line is delivered. Zero means Line alone.
+	StartLine int
+
 	// Fingerprint and Class are read back from the marker the comment was
 	// published with. See Comment.Fingerprint.
 	Fingerprint string
 	Class       string
+
+	// Severity is read back from the same marker. Empty means the comment was
+	// published before the marker carried one, so callers treat it as unknown
+	// and not as low.
+	Severity string
 
 	// Body is the comment as published: the title, the rationale, any
 	// suggestion, and the markers.
@@ -397,7 +470,7 @@ type IncrementalDiffer interface {
 // ReviewEvent selects the review disposition.
 type ReviewEvent string
 
-// Review dispositions. open-nitpick defaults to Comment: a bot that can block
+// Review dispositions. nitpick defaults to Comment: a bot that can block
 // merges is a bot people disable.
 const (
 	EventComment        ReviewEvent = "COMMENT"
@@ -423,6 +496,17 @@ type Provider interface {
 
 	// Name identifies the provider for logs and errors.
 	Name() string
+}
+
+// CreatedIssue identifies an issue opened on the forge from a review finding.
+type CreatedIssue struct {
+	Number int
+	URL    string
+}
+
+// IssueCreator is an optional Provider capability for opening tracked issues.
+type IssueCreator interface {
+	CreateIssue(ctx context.Context, ref Ref, title, body string, labels []string) (CreatedIssue, error)
 }
 
 // BaseResolver names the revision a ref's change is measured against: the

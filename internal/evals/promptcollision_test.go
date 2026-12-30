@@ -69,9 +69,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/prompt"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/prompt"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // shippedPromptTexts renders the prompt text a review is generated from, keyed
@@ -96,6 +96,7 @@ func shippedPromptTexts(t *testing.T) map[string]string {
 	// measured, the whole contract collides with exactly one keyword, and it is
 	// the "utc"-inside-"outcome" accident already disclosed three times below.
 	out["validation-contract"] = review.ValidationContract()
+	out["generation-lookups"] = review.GenerationLookupInstructions()
 	// The slop layer is in the prompt whenever review.slop is on, which the
 	// slop corpus needs, so its keywords are swept against it too.
 	out["slop"] = prompt.SlopGuidance()

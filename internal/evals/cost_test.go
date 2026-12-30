@@ -17,8 +17,8 @@ import (
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // The cost block had NO test coverage at all when this file was written, which
@@ -788,6 +788,10 @@ func TestUsageReturnedByTheMeterIsACopy(t *testing.T) {
 
 	_, _ = client.LLM.GenerateContent(t.Context(), nil)
 	held := m.Usage()
+	held.PerCall[0].Prompt = 999
+	if got := m.Usage().PerCall[0].Prompt; got != 10 {
+		t.Fatalf("mutating returned usage changed meter prompt to %d", got)
+	}
 
 	_, _ = client.LLM.GenerateContent(t.Context(), nil)
 	if got := held.Calls(); got != 1 {
@@ -1109,7 +1113,7 @@ func TestAgeIsWholeCalendarDays(t *testing.T) {
 
 // TestJudgeSpendIsNotAContenderCost keeps the two ledgers apart.
 //
-// Nobody running open-nitpick pays for a judge. Folding its tokens into a
+// Nobody running nitpick pays for a judge. Folding its tokens into a
 // contender's cost would overstate what the tool costs by whatever the judge
 // happens to charge, currently more than the input rate of more than half the
 // battery.
@@ -1279,7 +1283,7 @@ func TestAPublishedFreeCacheRateIsNotTheInputFallback(t *testing.T) {
 // and nothing here can say which. It was billed silently at the 5-minute rate,
 // the cheaper of the two, which is the flattering direction.
 //
-// Nothing in open-nitpick enables prompt caching today, which is why this is
+// Nothing in nitpick enables prompt caching today, which is why this is
 // encoded rather than left as a comment: "no path sends these tokens" is a
 // property of this month's call sites.
 func TestTwoPublishedCacheWriteRatesMakeTheCallUnpriceable(t *testing.T) {

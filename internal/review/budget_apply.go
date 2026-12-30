@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // applyBudget enforces the spending ceiling, returning what it decided and a
@@ -44,7 +44,7 @@ func (e *Engine) applyBudget(
 	}
 
 	ranked := Rank(files)
-	keep, fit := FitToBudget(e.Config, plan, ranked, remaining)
+	keep, fit := fitToBudgetWith(e.Config, plan, ranked, remaining, e.Deep)
 	fit.Prior = priorSpent
 
 	if !fit.Trimmed() {
@@ -88,15 +88,27 @@ func (e *Engine) applyBudget(
 		return &fit, empty, nil
 	}
 
-	trimmed, err := bundle.AssembleWith(ctx, e.Config, kept, fetch, bundle.ListerFrom(e.Provider, ref))
+	trimmed, err := bundle.AssembleReserving(ctx, e.Config, kept, fetch, bundle.ListerFrom(e.Provider, ref), bundle.Reserve{Tokens: plan.FramingReserved})
 	if err != nil {
 		return nil, nil, fmt.Errorf("re-assemble under the spending ceiling: %w", err)
+	}
+	for _, skipped := range plan.Skipped {
+		found := false
+		for _, existing := range trimmed.Skipped {
+			if existing == skipped {
+				found = true
+				break
+			}
+		}
+		if !found {
+			trimmed.Skipped = append(trimmed.Skipped, skipped)
+		}
 	}
 	trimmed.Skipped = append(trimmed.Skipped, budgetSkips(fit.Dropped)...)
 
 	// The trimmed plan is what gets sent, so the reported estimate is
 	// recomputed from it rather than left as the projection that chose it.
-	fit.After = EstimatePlan(e.Config, trimmed)
+	fit.After = estimatePlanWith(e.Config, trimmed, e.Deep)
 	fit.Forced = fit.After.Dollars > remaining
 
 	return &fit, trimmed, nil

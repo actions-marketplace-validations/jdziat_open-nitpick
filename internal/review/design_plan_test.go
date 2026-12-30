@@ -9,11 +9,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 )
 
@@ -190,8 +190,8 @@ func TestMergedDesignClaimsKeepBothContextsUnderExpertLimit(t *testing.T) {
 	}
 	validator.PromptTokenLimit = 1
 	kept, _, failures := validator.validateWithCoverage(t.Context(), []Finding{first}, nil)
-	if len(kept) != 1 || len(failures) != 1 || model.callCount() != 0 || !strings.Contains(kept[0].Unresolved, "token limit") {
-		t.Fatalf("oversized expert evidence lost its claim or ran anyway: kept=%+v failures=%v", kept, failures)
+	if len(kept) != 1 || len(failures) != 0 || model.callCount() != 0 || !strings.Contains(kept[0].Unresolved, "token limit") {
+		t.Fatalf("oversized expert evidence lost its claim, ran anyway, or failed the stage: kept=%+v failures=%v", kept, failures)
 	}
 	validator.PromptTokenLimit = 60000
 	_, _, failures = validator.validateWithCoverage(t.Context(), []Finding{first}, nil)

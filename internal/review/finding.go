@@ -2,12 +2,13 @@ package review
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // TaskContext retains the exact source rendering that produced a design claim.
@@ -17,6 +18,21 @@ type TaskContext struct {
 	Lines map[string]int
 	// Spans records partial files; Lines contains only whole-file evidence.
 	Spans map[string][]bundle.SourceSpan
+	// Sections is Text one file at a time, in order, so an expert asked about a task whose
+	// evidence is over its prompt limit can be shown a part of it that is made of whole files.
+	Sections []TaskSection
+	// Reused is true when the model answered this task in an earlier review and that answer was
+	// served from its stored progress. An answer a notary replays is not marked: the notary sits
+	// below the batch, and the report's Notary status says that some were replayed. A claim in the report is then one the model made against
+	// the text the request held then, which is how a claim that looks stale is told from one the
+	// model made again in this run.
+	Reused bool
+}
+
+// TaskSection is the rendering of one file of a design task.
+type TaskSection struct {
+	Path string
+	Text string
 }
 
 // Finding is one issue reported about the change.
@@ -29,6 +45,10 @@ type Finding struct {
 	TaskContext *TaskContext `json:"-"`
 	// SummaryOnly keeps valid source evidence off invented inline anchors.
 	SummaryOnly bool `json:"-"`
+	// deepAgents records the distinct deep-review agents (for example "general",
+	// "security", "sweep:1") that independently drafted this finding or a
+	// duplicate merged into it.
+	deepAgents []string
 	// Path is the repository-relative file the finding is about.
 	Path string `json:"path"`
 
@@ -36,7 +56,7 @@ type Finding struct {
 	Line int `json:"line"`
 
 	// EndLine is the last line of a multi-line anchor. Zero means the finding
-	// is anchored to Line alone, which is what open-nitpick's own reviews
+	// is anchored to Line alone, which is what nitpick's own reviews
 	// always produce: the prompt's contract is to anchor AT the defect, and the
 	// hand-authored schema does not offer a model this field.
 	//
@@ -61,7 +81,7 @@ type Finding struct {
 	// as missing a defect it explicitly located, and a benchmark that reports a
 	// competitor missing something it found is worse than one that does not run.
 	//
-	// open-nitpick's own reviews leave this empty: the schema does not offer it
+	// nitpick's own reviews leave this empty: the schema does not offer it
 	// and one finding gets one anchor.
 	AlsoAt []LineSpan `json:"also_at,omitempty"`
 
@@ -129,6 +149,17 @@ type Finding struct {
 	// Rationale explains the consequence and the reasoning.
 	Rationale string `json:"rationale"`
 
+	// Confidence is the reviewer's own estimate, from 0 to 1, that the defect
+	// is real and reachable. Nil means the reviewer gave none: an analyzer
+	// finding, or a model that ignored the schema. It is a model's claim and is
+	// treated as one, kept apart from Severity, which says how much the defect
+	// matters if it is real.
+	Confidence *float64 `json:"confidence,omitempty"`
+
+	// Citation quotes the lines of shown code the claim rests on, empty when
+	// the reviewer quoted none.
+	Citation string `json:"citation,omitempty"`
+
 	// Suggestion is optional replacement code for the anchored line, or for
 	// the lines Line through FixEndLine when FixEndLine is set.
 	Suggestion string `json:"suggestion"`
@@ -143,6 +174,10 @@ type Finding struct {
 	// FixValidated is set by the engine when a multi-line suggestion's range
 	// passed validation. Not serialized: a model does not get to claim it.
 	FixValidated bool `json:"-"`
+
+	// FormatHeld is set when a Go suggestion would leave formatted code unformatted. It is
+	// described and not offered as a one-click change.
+	FormatHeld bool `json:"-"`
 
 	// Source names where the finding came from: a linter's rule id, or the
 	// reviewing model. It is not part of the model-facing schema, since the
@@ -189,6 +224,9 @@ type Finding struct {
 	// Evidence nothing has to restore it.
 	Unresolved   string `json:"-"`
 	UnresolvedBy string `json:"-"`
+	// PartialView says how much of the evidence an expert's confirmation rested on, when
+	// the task's evidence did not fit the expert's prompt and it was shown part of it.
+	PartialView string `json:"-"`
 
 	// FromAnalyzer records that a deterministic analyzer reported this finding
 	// rather than a model. Source already names WHICH one, but Source is free
@@ -231,6 +269,40 @@ func (f Finding) Valid() bool {
 	return strings.TrimSpace(f.Path) != "" &&
 		strings.TrimSpace(f.Title) != "" &&
 		f.Line > 0
+}
+
+// maxRecoveredTitle bounds a title taken from a rationale, in runes.
+const maxRecoveredTitle = 100
+
+// withRecoveredTitle fills a missing title from the finding's own rationale.
+//
+// A title is display text, and a model that omits it has still made a complete
+// claim: a critical injection with a path, a line and a reason was lost here
+// for want of a heading. Only a blank title is replaced, and only when the
+// rest of the finding would be publishable, so this never turns an empty
+// object into a finding. The text is a verbatim excerpt of the rationale, cut
+// at its first sentence or at maxRecoveredTitle runes with an ellipsis, so it
+// asserts nothing the model did not say and is the same on every replay.
+// The second result reports whether a title was supplied.
+func withRecoveredTitle(f Finding) (Finding, bool) {
+	if strings.TrimSpace(f.Title) != "" {
+		return f, false
+	}
+	if strings.TrimSpace(f.Path) == "" || f.Line <= 0 || !config.Severity(f.Severity).IsFinding() {
+		return f, false
+	}
+	rationale := strings.Join(strings.Fields(f.Rationale), " ")
+	if rationale == "" {
+		return f, false
+	}
+	if end := strings.IndexAny(rationale, ".!?"); end >= 0 && (end+1 == len(rationale) || rationale[end+1] == ' ') {
+		rationale = rationale[:end+1]
+	}
+	if runes := []rune(rationale); len(runes) > maxRecoveredTitle {
+		rationale = strings.TrimSpace(string(runes[:maxRecoveredTitle-1])) + "…"
+	}
+	f.Title = rationale
+	return f, true
 }
 
 // LineSpan is a contiguous run of lines, inclusive. EndLine of zero, or below
@@ -277,6 +349,24 @@ func sortFindings(findings []Finding) {
 	})
 }
 
+// rankFastFindings breaks severity ties by confidence when findings compete for slots.
+// With equal evidence, the preceding path and line order still holds.
+func rankFastFindings(findings []Finding) {
+	confidence := func(f Finding) float64 {
+		if f.Confidence == nil {
+			return 0
+		}
+		return *f.Confidence
+	}
+	sort.SliceStable(findings, func(i, j int) bool {
+		a, b := findings[i], findings[j]
+		if a.Sev().Rank() != b.Sev().Rank() {
+			return a.Sev().Rank() > b.Sev().Rank()
+		}
+		return confidence(a) > confidence(b)
+	})
+}
+
 // dedupe removes findings that report the same defect at the same place,
 // keeping the first occurrence.
 func dedupe(findings []Finding) []Finding {
@@ -318,7 +408,11 @@ func (c Counts) String() string {
 	var parts []string
 	for _, s := range order {
 		if n := c[s]; n > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s", n, s))
+			label := string(s)
+			if n != 1 && (s == config.SeverityError || s == config.SeverityWarning || s == config.SeverityNit) {
+				label += "s"
+			}
+			parts = append(parts, fmt.Sprintf("%d %s", n, label))
 		}
 	}
 
@@ -343,3 +437,14 @@ func IsAdvisoryRule(rule string) bool { return advisoryRule.MatchString(rule) }
 // scanner: deterministic evidence, which no model pass judges. See
 // Engine.Review, which holds these out of triage and validation.
 func (f Finding) IsAdvisory() bool { return f.FromAnalyzer && IsAdvisoryRule(f.Source) }
+
+// clampConfidence keeps a model's confidence inside [0, 1]. A value outside
+// it is the model misreading the scale rather than a stronger claim, so it is
+// pinned to the nearest end; NaN carries no claim at all and becomes nil.
+func clampConfidence(c *float64) *float64 {
+	if c == nil || math.IsNaN(*c) {
+		return nil
+	}
+	v := min(max(*c, 0), 1)
+	return &v
+}

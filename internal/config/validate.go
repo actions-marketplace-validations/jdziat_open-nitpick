@@ -12,6 +12,9 @@ import (
 // ErrNoModel distinguishes missing model settings from invalid configuration.
 var ErrNoModel = errors.New("no reviewer model configured")
 
+// maxVotes bounds review.votes: each run is a full generation call.
+const maxVotes = 5
+
 // onlyNoModel reports whether every validation error is missing model settings.
 func onlyNoModel(err error) bool {
 	if err == nil {
@@ -45,6 +48,7 @@ func onlyNoModel(err error) bool {
 func (c *Config) Validate() error {
 	var errs []error
 
+	errs = append(errs, c.envErrs...)
 	errs = append(errs, c.Models.validate()...)
 	errs = append(errs, c.Review.validate()...)
 	errs = append(errs, c.Linters.validate()...)
@@ -53,6 +57,9 @@ func (c *Config) Validate() error {
 	errs = append(errs, c.Standards.Validate())
 	errs = append(errs, c.Practices.Validate())
 	errs = append(errs, c.Security.validate()...)
+	errs = append(errs, c.Execution.validate())
+	errs = append(errs, c.Observability.validate())
+	errs = append(errs, c.Server.validate())
 
 	for i, ins := range c.Instructions {
 		if strings.TrimSpace(ins.Path) == "" {
@@ -84,11 +91,20 @@ func (m Models) validate() []error {
 	if m.Validate != nil {
 		errs = append(errs, prefixAll("models.validate", m.Validate.validate(false))...)
 	}
+	for i := range m.ValidateEnsemble {
+		errs = append(errs, prefixAll(fmt.Sprintf("models.validate_ensemble[%d]", i), m.ValidateEnsemble[i].validate(false))...)
+	}
 	if m.Fix != nil {
 		errs = append(errs, prefixAll("models.fix", m.Fix.validate(false))...)
 		if strings.TrimSpace(m.Fix.Model) == "" {
 			errs = append(errs, errors.New("models.fix: model is required"))
 		}
+	}
+	if m.FixReview != nil {
+		errs = append(errs, prefixAll("models.fix_review", m.FixReview.validate(false))...)
+	}
+	if m.FixCritic != nil {
+		errs = append(errs, prefixAll("models.fix_critic", m.FixCritic.validate(false))...)
 	}
 	if m.Security != nil {
 		errs = append(errs, prefixAll("models.security", m.Security.validate(false))...)
@@ -153,8 +169,14 @@ func (s ModelSpec) validate(required bool) []error {
 		}
 	}
 
-	if s.Temperature != nil && (*s.Temperature < 0 || *s.Temperature > 2) {
+	// !(t >= 0 && t <= 2) rather than t < 0 || t > 2: NaN fails every
+	// comparison, so the second form admits it, and a NaN cannot be encoded
+	// into the request or into the client's cache key.
+	if s.Temperature != nil && !(*s.Temperature >= 0 && *s.Temperature <= 2) {
 		errs = append(errs, fmt.Errorf("temperature %.2f out of range [0, 2]", *s.Temperature))
+	}
+	if s.RetryMaxTokens < 0 {
+		errs = append(errs, fmt.Errorf("retry_max_tokens must not be negative, got %d", s.RetryMaxTokens))
 	}
 	if s.MaxTokens < 0 {
 		errs = append(errs, fmt.Errorf("max_tokens must not be negative, got %d", s.MaxTokens))
@@ -242,6 +264,18 @@ func (s ModelSpec) validate(required bool) []error {
 
 func (r Review) validate() []error {
 	var errs []error
+	if r.Learnings.MaxTokens < 0 || r.Learnings.MaxTokens > 8192 {
+		errs = append(errs, fmt.Errorf("review.learnings.max_tokens must be from 0 to 8192"))
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Learnings.Mode)) {
+	case "", "off", "approve", "propose", "auto":
+	default:
+		errs = append(errs, fmt.Errorf("review.learnings.mode %q must be off, approve, propose or auto", r.Learnings.Mode))
+	}
+	if r.Learnings.MinSignals < 0 || r.Learnings.MinPeople < 0 || r.Learnings.MinPullRequests < 0 ||
+		r.Learnings.TTLDays < 0 || r.Learnings.MaxAutoPerRepo < 0 || r.Learnings.MaxAutoPerFile < 0 {
+		errs = append(errs, errors.New("review.learnings automatic thresholds must not be negative"))
+	}
 
 	// A mention is the origin converse.Command reads the verb relative to, so
 	// a blank one anchors at the start of every comment and reads whatever
@@ -255,7 +289,10 @@ func (r Review) validate() []error {
 	errs = append(errs, r.Budget.validate()...)
 	errs = append(errs, r.Respond.Fix.validate()...)
 	errs = append(errs, r.Respond.validate()...)
+	errs = append(errs, r.Autofix.validate()...)
 	errs = append(errs, r.validateSummaryStyle()...)
+	errs = append(errs, r.validateThread()...)
+	errs = append(errs, r.validateImages()...)
 
 	if r.MaxFiles <= 0 {
 		errs = append(errs, fmt.Errorf("review.max_files must be positive, got %d", r.MaxFiles))
@@ -266,6 +303,9 @@ func (r Review) validate() []error {
 	if r.MaxFilesPerRequest <= 0 {
 		errs = append(errs, fmt.Errorf("review.max_files_per_request must be positive, got %d", r.MaxFilesPerRequest))
 	}
+	if r.MaxDesignTasks < 0 {
+		errs = append(errs, fmt.Errorf("review.max_design_tasks must not be negative, got %d", r.MaxDesignTasks))
+	}
 	if r.Concurrency <= 0 {
 		errs = append(errs, fmt.Errorf("review.concurrency must be positive, got %d", r.Concurrency))
 	}
@@ -274,6 +314,32 @@ func (r Review) validate() []error {
 	}
 	if !r.FailOn.Valid() {
 		errs = append(errs, fmt.Errorf("review.fail_on %q is not a severity", r.FailOn))
+	}
+	if r.Votes < 0 || r.Votes > maxVotes {
+		errs = append(errs, fmt.Errorf("review.votes must be from 0 to %d, got %d", maxVotes, r.Votes))
+	}
+	errs = append(errs, r.Deep.validate()...)
+	errs = append(errs, r.Grounding.validate()...)
+	switch r.Verify {
+	case "", VerifyConfirmed, VerifyNotRefuted:
+	default:
+		errs = append(errs, fmt.Errorf("review.verify %q is not confirmed or not_refuted; leave it empty to turn verification off", r.Verify))
+	}
+	// The negated form also refuses NaN, which every ordered comparison passes.
+	if !(r.Jev.Threshold >= 0 && r.Jev.Threshold <= 1) {
+		errs = append(errs, fmt.Errorf("review.jev.threshold must be from 0 to 1, got %v; leave it at 0 to turn the filter off", r.Jev.Threshold))
+	}
+	if reservedCredentialEnv(r.Jev.APIKeyEnv) {
+		errs = append(errs, errors.New("review.jev.api_key_env must name a dedicated model API key"))
+	}
+	if r.MaxRounds < 0 {
+		errs = append(errs, fmt.Errorf("review.max_rounds cannot be negative, got %d", r.MaxRounds))
+	}
+	// "none" is refused rather than read as "never settle": it is the fail_on
+	// spelling for "no threshold", and on this key it would silently do the
+	// opposite of what the same word does there.
+	if r.StopAt != "" && !r.StopAt.IsFinding() {
+		errs = append(errs, fmt.Errorf("review.stop_at %q is not a finding severity; leave it empty to never settle", r.StopAt))
 	}
 	if !r.MinSeverity.Valid() {
 		errs = append(errs, fmt.Errorf("review.min_severity %q is not a severity", r.MinSeverity))
@@ -477,4 +543,58 @@ func (s Standards) Validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (d DeepReview) validate() []error {
+	var errs []error
+	if len(d.Agents) == 0 {
+		errs = append(errs, errors.New("review.deep.agents must name at least one agent"))
+	}
+	seen := map[string]bool{}
+	for _, a := range d.Agents {
+		switch a {
+		case DeepAgentGeneral, DeepAgentSecurity:
+		default:
+			errs = append(errs, fmt.Errorf("review.deep.agents: %q is not %s or %s", a, DeepAgentGeneral, DeepAgentSecurity))
+		}
+		if seen[a] {
+			errs = append(errs, fmt.Errorf("review.deep.agents names %q twice", a))
+		}
+		seen[a] = true
+	}
+	switch d.Prompts {
+	case "", DeepPromptsMira, DeepPromptsNitpick:
+	default:
+		errs = append(errs, fmt.Errorf("review.deep.prompts %q is not %s or %s; leave it empty for this tool's own", d.Prompts, DeepPromptsMira, DeepPromptsNitpick))
+	}
+	if d.MaxTurns < 1 || d.MaxTurns > 30 {
+		errs = append(errs, fmt.Errorf("review.deep.max_turns must be between 1 and 30, got %d", d.MaxTurns))
+	}
+	if !(d.Temperature >= 0 && d.Temperature <= 2) {
+		errs = append(errs, fmt.Errorf("review.deep.temperature must be between 0 and 2, got %g", d.Temperature))
+	}
+	switch d.Reasoning {
+	case "", ReasoningMinimal, ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax, ReasoningOff:
+	default:
+		errs = append(errs, fmt.Errorf("review.deep.reasoning %q is not a reasoning level", d.Reasoning))
+	}
+	if d.MaxTokens < 0 {
+		errs = append(errs, fmt.Errorf("review.deep.max_tokens must not be negative, got %d", d.MaxTokens))
+	}
+	if d.Timeout < 0 {
+		errs = append(errs, fmt.Errorf("review.deep.timeout must not be negative, got %s", d.Timeout))
+	}
+	if !(d.ConfidenceFloor >= 0 && d.ConfidenceFloor <= 1) {
+		errs = append(errs, fmt.Errorf("review.deep.confidence_floor must be between 0 and 1, got %g", d.ConfidenceFloor))
+	}
+	if d.LowPriorityCap < 0 {
+		errs = append(errs, fmt.Errorf("review.deep.low_priority_cap must not be negative, got %d", d.LowPriorityCap))
+	}
+	if d.MaxFilesPerRequest <= 0 {
+		errs = append(errs, fmt.Errorf("review.deep.max_files_per_request must be positive, got %d", d.MaxFilesPerRequest))
+	}
+	if d.TokenBudgetPerRequest <= 0 {
+		errs = append(errs, fmt.Errorf("review.deep.token_budget_per_request must be positive, got %d", d.TokenBudgetPerRequest))
+	}
+	return errs
 }

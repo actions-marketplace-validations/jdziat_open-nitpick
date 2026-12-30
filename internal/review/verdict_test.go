@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // verdictsFor turns findings a test wants triage to publish into the verdicts
@@ -285,6 +285,12 @@ func TestAReplacementSuggestionCarriesItsOwnFixEndLine(t *testing.T) {
 	if shorter[0].FixEndLine != 4 {
 		t.Errorf("FixEndLine = %d, want triage's 4: a one-line replacement must not keep the reviewer's wider range", shorter[0].FixEndLine)
 	}
+	unchanged, _ := triageWith(t, before, TriageResult{Verdicts: []Verdict{{
+		Number: 1, Severity: "warning", Class: "correctness", Suggestion: "replacement", FixEndLine: 4,
+	}}})
+	if len(unchanged) != 1 || unchanged[0].Suggestion != "replacement" || unchanged[0].FixEndLine != 4 || unchanged[0].Line != 4 {
+		t.Fatalf("omitted rewrite line moved or discarded the anchored replacement: %+v", unchanged)
+	}
 
 	held, _ := triageWith(t, before, TriageResult{Verdicts: []Verdict{{
 		Number: 1, Severity: "warning", Class: "correctness",
@@ -415,5 +421,24 @@ func TestAMergeSurvivesTheShippedSchema(t *testing.T) {
 	}
 	if len(result.Dropped) != 1 || result.Dropped[0].DuplicateOf != 1 {
 		t.Fatalf("dropped = %+v, want duplicate_of 1", result.Dropped)
+	}
+}
+
+// A replacement written for the line triage moved the finding to must not
+// replace the cleared suggestion: it would patch the relocated line with text
+// authored against the line the reviewer anchored.
+func TestARelocatedFindingDoesNotTakeTriagesReplacementSuggestion(t *testing.T) {
+	before := []Finding{{
+		Path: "app.go", Line: 4, EndLine: 4, Severity: "warning", Class: "correctness",
+		Title: "t", Rationale: "why", Suggestion: "orig", FixEndLine: 4,
+	}}
+	got, _ := triageWith(t, before, TriageResult{Verdicts: []Verdict{{
+		Number: 1, Severity: "warning", Class: "correctness", Line: 7, Suggestion: "replacement", FixEndLine: 7,
+	}}})
+	if got[0].Line != 7 {
+		t.Fatalf("line = %d, want the relocated 7", got[0].Line)
+	}
+	if got[0].Suggestion != "" || got[0].FixEndLine != 0 {
+		t.Errorf("relocated finding carries suggestion %q fixend %d, want none", got[0].Suggestion, got[0].FixEndLine)
 	}
 }

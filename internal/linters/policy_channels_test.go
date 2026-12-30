@@ -41,14 +41,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/gomod"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/gomod"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // goProbe writes a single-module repository containing app.go with the given
@@ -154,7 +155,7 @@ func goSource(firstLine string, bodies ...string) string {
 // It is assembled rather than written literally so that this FILE does not
 // contain one at column 1. positionsRewritten scans the package under analysis,
 // and a test that plants a working directive in its own source would make
-// open-nitpick refuse to analyze internal/linters the next time anybody edits
+// nitpick refuse to analyze internal/linters the next time anybody edits
 // it, a detector that breaks the review of its own package gets deleted.
 func lineDirective(target string, line int) string {
 	return "//" + "line " + target + ":" + strconv.Itoa(line)
@@ -174,7 +175,7 @@ func lineDirective(target string, line int) string {
 // Report.Error and the status "ran(isolated)": byte-identical to a clean review,
 // in strict mode as well as auto.
 //
-// The fix is an open-nitpick-owned config living outside the tree, which is a
+// The fix is an nitpick-owned config living outside the tree, which is a
 // different thing from the tree supplying policy. Delete `generated: disable`
 // from golangci.yml and this test fails.
 func TestAGeneratedFileHeaderDoesNotSilenceTheFileUnderReview(t *testing.T) {
@@ -229,7 +230,7 @@ func TestOpenNitpickAnalyzerConfigIsNeverWrittenIntoTheRepository(t *testing.T) 
 	defer cleanup()
 
 	if rel, err := filepath.Rel(repo, file); err == nil && !strings.HasPrefix(rel, "..") {
-		t.Fatalf("open-nitpick wrote its analyzer config to %s, inside the repository under "+
+		t.Fatalf("nitpick wrote its analyzer config to %s, inside the repository under "+
 			"review; that is this tool putting policy into the tree and then reading it back", file)
 	}
 
@@ -256,7 +257,7 @@ func TestOpenNitpickAnalyzerConfigIsNeverWrittenIntoTheRepository(t *testing.T) 
 	writeFile(t, repo, "app.go", goSource("", uncheckedError("F")))
 
 	if _, err := (&golangciLint{}).Run(context.Background(), repo, []string{"app.go"}); err == nil {
-		t.Fatal("golangci-lint ran without the configuration open-nitpick owns; a review that " +
+		t.Fatal("golangci-lint ran without the configuration nitpick owns; a review that " +
 			"cannot be contained has to be a visible failure, not a quieter review")
 	}
 }
@@ -450,7 +451,7 @@ func TestALineDirectiveMakesTheGoAnalyzerRefuse(t *testing.T) {
 				t.Fatalf("Run: %v", err)
 			}
 
-			statuses := set.Statuses()
+			statuses := golangciStatuses(t, set.Statuses())
 			if len(statuses) != 1 || statuses[0].Outcome != review.LinterFailed {
 				t.Fatalf("statuses = %+v, want golangci-lint recorded as having not run", statuses)
 			}
@@ -494,7 +495,7 @@ func TestSourceThatMerelyMentionsALineDirectiveIsAnalyzed(t *testing.T) {
 //
 // positionsRewritten reads the source of the package under analysis, and the
 // files describing the attack are in this repository. If any of them contains a
-// working directive, open-nitpick refuses to review changes to its own analyzer
+// working directive, nitpick refuses to review changes to its own analyzer
 // package, which is both a bug and the kind that only shows up in production.
 func TestThisPackageIsAnalyzable(t *testing.T) {
 	entries, err := os.ReadDir(".")
@@ -512,7 +513,7 @@ func TestThisPackageIsAnalyzable(t *testing.T) {
 			t.Fatal(err)
 		}
 		if line := goDirectiveLine(e.Name(), src); line != 0 {
-			t.Errorf("%s:%d is a working Go line directive; open-nitpick would refuse to "+
+			t.Errorf("%s:%d is a working Go line directive; nitpick would refuse to "+
 				"analyze its own linters package", e.Name(), line)
 		}
 	}
@@ -590,9 +591,22 @@ func TestDiscardedAnalyzerFindingsAreCountedAndNamed(t *testing.T) {
 // filesystem. It must not become a way for an analyzer's output to ask whether
 // an arbitrary absolute path exists on the machine running the review.
 func TestADiscardIsNotRecordedForAPathOutsideTheCheckout(t *testing.T) {
-	set := New(t.TempDir(), baseConfig(), nil)
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "checkout")
+	if err := os.Mkdir(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(parent, "outside.go"), filepath.Join(repo, "unchanged.go")} {
+		if err := os.WriteFile(path, []byte("package probe\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set := New(repo, baseConfig(), nil)
+	if got := set.reasonForUnknownPath("unchanged.go"); got != review.DiscardNotInChange {
+		t.Fatalf("existing checkout file = %q, want %q", got, review.DiscardNotInChange)
+	}
 
-	for _, path := range []string{"/etc/passwd", "../../etc/passwd", ""} {
+	for _, path := range []string{"../outside.go", "/etc/passwd", "../../etc/passwd", ""} {
 		if got := set.reasonForUnknownPath(path); got != review.DiscardPathNotInCheckout {
 			t.Errorf("reasonForUnknownPath(%q) = %q, want %q: a path that is not inside the "+
 				"checkout is not a file this review can have an opinion about",
@@ -746,7 +760,9 @@ func TestAChangedFileTheBuildExcludesIsNamed(t *testing.T) {
 			if len(published) != 0 {
 				t.Fatalf("the fixture no longer exercises the silencing; findings = %+v", published)
 			}
-			if s := set.Statuses(); len(s) != 1 || s[0].Outcome != review.LinterRan {
+			if s := set.Statuses(); !slices.ContainsFunc(s, func(status review.LinterStatus) bool {
+				return status.Linter == "golangci-lint" && status.Outcome == review.LinterRan
+			}) {
 				t.Fatalf("statuses = %+v, want golangci-lint recorded as having run", s)
 			}
 
@@ -972,7 +988,7 @@ func TestACgoFileIsUnreadWhenCgoIsOffAndIsNamed(t *testing.T) {
 				t.Fatalf("findings = %+v, want any = %v: the fixture no longer measures what it claims to",
 					published, tc.wantFindings)
 			}
-			if s := set.Statuses(); len(s) != 1 || s[0].Outcome != review.LinterRan {
+			if s := golangciStatuses(t, set.Statuses()); len(s) != 1 || s[0].Outcome != review.LinterRan {
 				t.Fatalf("statuses = %+v, want golangci-lint recorded as having run", s)
 			}
 
@@ -1027,7 +1043,7 @@ func TestAChangedGoFileOutsideEveryModuleIsNamed(t *testing.T) {
 	if len(published) != 1 || published[0].Path != "backend/app.go" {
 		t.Fatalf("findings = %+v, want exactly the one from the module that was analyzed", published)
 	}
-	if s := set.Statuses(); len(s) != 1 || s[0].Outcome != review.LinterRan {
+	if s := golangciStatuses(t, set.Statuses()); len(s) != 1 || s[0].Outcome != review.LinterRan {
 		t.Fatalf("statuses = %+v, want golangci-lint recorded as having run", s)
 	}
 	if d := set.Discarded(); len(d) != 0 {
@@ -1105,7 +1121,7 @@ func TestAChangedGoFileTheIgnoreListWithheldIsNamed(t *testing.T) {
 			if !hasPath(published, "app.go") {
 				t.Fatalf("findings = %+v, want the one from the file that was analyzed", published)
 			}
-			if s := set.Statuses(); len(s) != 1 || s[0].Outcome != review.LinterRan {
+			if s := golangciStatuses(t, set.Statuses()); len(s) != 1 || s[0].Outcome != review.LinterRan {
 				t.Fatalf("statuses = %+v, want golangci-lint recorded as having run", s)
 			}
 
@@ -1206,7 +1222,7 @@ func TestAChangedGoFileIsNamedWhenTheIgnoreListWithheldThemAll(t *testing.T) {
 			// nothing to read has not gone missing. What it may not do is
 			// describe the CHANGE, which it cannot see, rather than the
 			// selection, which is what it was handed.
-			s := set.Statuses()
+			s := golangciStatuses(t, set.Statuses())
 			if len(s) != 1 || s[0].Outcome != review.LinterSkipped {
 				t.Fatalf("statuses = %+v, want golangci-lint recorded as skipped", s)
 			}
@@ -1348,7 +1364,7 @@ func TestAModuleUnderAnOldGoDirectiveIsNamed(t *testing.T) {
 						"measures the gate it was built for", published, notWant, tc.directive)
 				}
 			}
-			if s := set.Statuses(); len(s) != 1 || s[0].Outcome != review.LinterRan {
+			if s := golangciStatuses(t, set.Statuses()); len(s) != 1 || s[0].Outcome != review.LinterRan {
 				t.Fatalf("statuses = %+v, want golangci-lint recorded as having run", s)
 			}
 
@@ -1721,7 +1737,7 @@ func TestTheSuppressionDetectorMatchesGolangciLintsOwnRule(t *testing.T) {
 // file.
 //
 // It goes through the runner rather than shelling out directly so that the
-// measurement is taken under the configuration open-nitpick ships,
+// measurement is taken under the configuration nitpick ships,
 // a comment that suppresses nothing under stock defaults but everything under
 // ours would be a fact about a run nobody has.
 func suppressedByGolangciLint(t *testing.T, comment string) bool {
@@ -1781,4 +1797,18 @@ func TestTheGoEnvironmentIsReadOneLinePerVariable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The secret scanner can run alongside a selected analyzer. These guards
+// check golangci's exact outcome without making that scanner's installation
+// decide whether an unrelated containment or coverage test passes.
+func golangciStatuses(t *testing.T, statuses []review.LinterStatus) []review.LinterStatus {
+	t.Helper()
+	var out []review.LinterStatus
+	for _, status := range statuses {
+		if status.Linter == "golangci-lint" {
+			out = append(out, status)
+		}
+	}
+	return out
 }

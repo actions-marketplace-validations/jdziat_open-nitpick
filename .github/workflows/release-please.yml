@@ -4,8 +4,10 @@ name: Release PR
 # release-please keeps one pull request open whose title carries the next
 # version, computed from the commit types since the last tag (feat: minor,
 # fix: patch, a "!" or BREAKING CHANGE footer: major), and whose body is the
-# changelog. Merging that pull request tags the release and creates it on
-# GitHub; release.yml then builds, signs and attaches the binaries.
+# changelog. Merging that pull request creates a draft GitHub release and
+# pushes the git tag so release.yml can build, sign, attach the binaries, and
+# publish the release once all assets are in place (immutable releases reject
+# uploads after publish).
 on:
   push:
     branches: [main]
@@ -15,16 +17,23 @@ permissions: {}
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    # Nothing here checks out the repository, and release-please writes with
+    # the App token below, so the workflow's own token is read only.
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      # An App token rather than the workflow's own: a pull request the default
+      # token opens gets no workflow runs, so every release PR would wait on a
+      # manual approval. The org rejects fine-grained personal tokens that live
+      # longer than 366 days, and the App's token expires on its own. The App
+      # needs contents and pull requests read and write.
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          # A personal token rather than the workflow's own: a pull request
-          # the default token opens gets no workflow runs, so every release
-          # PR would wait on a manual approval. The token is fine-grained to
-          # this repository with contents and pull requests read and write.
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          app-id: ${{ secrets.NITPICK_APP_ID }}
+          private-key: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ steps.app.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json

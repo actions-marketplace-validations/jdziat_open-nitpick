@@ -7,7 +7,7 @@ import (
 
 // Environment variables that supply a model when the config file does not.
 // These mirror the SDK's own NewFromEnv convention so a user who already has
-// them exported can run open-nitpick with no config file at all.
+// them exported can run nitpick with no config file at all.
 const (
 	EnvProvider = "LLM_PROVIDER"
 	EnvModel    = "LLM_MODEL"
@@ -38,6 +38,7 @@ func (c *Config) applyEnv(getenv func(string) string) {
 	if strings.TrimSpace(d.BaseURL) == "" {
 		d.BaseURL = strings.TrimSpace(getenv(EnvBaseURL))
 	}
+	c.applyObservabilityEnv(getenv)
 }
 
 // WithReviewModelOverrides returns c with trusted runner model choices applied.
@@ -57,6 +58,16 @@ func WithReviewModelOverrides(c *Config, getenv func(string) string) *Config {
 	out.Models.Default.Provider = provider
 	if model := strings.TrimSpace(getenv(EnvReviewModel)); model != "" {
 		out.Models.Default.Model = model
+	}
+	// The review role reads models.review before the default, and fast-review
+	// always sets it, so leaving it alone kept the file's model for that role.
+	if c.Models.Review != nil {
+		review := *c.Models.Review
+		review.Provider = provider
+		if model := strings.TrimSpace(getenv(EnvReviewModel)); model != "" {
+			review.Model = model
+		}
+		out.Models.Review = &review
 	}
 	if c.Models.Triage != nil {
 		triage := *c.Models.Triage

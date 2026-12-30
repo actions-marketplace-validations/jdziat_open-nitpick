@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/practices"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/practices"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // approving returns a config with review.approve on and the analyzer gate as
@@ -68,10 +68,6 @@ func TestAPartlyFailedRunIsNotApproved(t *testing.T) {
 	}
 }
 
-// TestIncompleteFilesBlockApprovalEvenWhenPracticesAreGreen pins the
-// engineering-profile hole: PipelineComplete follows practices.ExitCode, and
-// that can be 0 while model batches still failed. Complete() is what refuses
-// the approval the practices green light would otherwise permit.
 func TestIncompleteFilesBlockApprovalEvenWhenPracticesAreGreen(t *testing.T) {
 	target := practices.Target{Kind: practices.FileTarget, ID: "a.go"}
 	r := &Report{
@@ -88,8 +84,8 @@ func TestIncompleteFilesBlockApprovalEvenWhenPracticesAreGreen(t *testing.T) {
 			}},
 		},
 	}
-	if !r.PipelineComplete() {
-		t.Fatalf("setup: PipelineComplete must be true under a green practices report; problems=%v", r.Practices.Problems())
+	if r.PipelineComplete() {
+		t.Fatal("green practices erased unread source")
 	}
 	if r.Complete() {
 		t.Fatal("setup: Complete must be false while Incomplete is set")
@@ -384,5 +380,45 @@ func TestResidualEligibleRequiresNonEmptyFindingsWithinFloor(t *testing.T) {
 	}
 	if residualEligible(&Report{Findings: []Finding{{Severity: "info"}}, PriorComments: 2}, cfg) {
 		t.Error("residualEligible must still require cleared standing threads")
+	}
+}
+
+// A finding no expert checked, because its evidence did not fit the prompt, must not be
+// approved over. The review is complete now, and what used to stop the approval was the
+// failed stage.
+func TestResidualApproveRefusesAFindingNoExpertChecked(t *testing.T) {
+	unchecked := Finding{Path: "a.go", Line: 1, Severity: "info", Title: "doc",
+		Unresolved: unvalidatedPrefix + ": complete design evidence exceeds expert prompt token limit", UnresolvedBy: "validation"}
+	r := &Report{Findings: []Finding{unchecked}, ResidualApprove: true}
+	if got := reviewEvent(r, residualApproving(config.SeverityInfo)); got != vcs.EventComment {
+		t.Errorf("event = %q, want comment: an expert never looked at the finding", got)
+	}
+	if residualJudgeEligible(r, residualApproving(config.SeverityInfo)) {
+		t.Error("the judge was asked to approve a review with a finding no expert checked")
+	}
+	checked := unchecked
+	checked.Unresolved, checked.UnresolvedBy = "", ""
+	r.Findings = []Finding{checked}
+	if got := reviewEvent(r, residualApproving(config.SeverityInfo)); got != vcs.EventApprove {
+		t.Errorf("event = %q, want approve once the finding is checked", got)
+	}
+}
+
+// The stage used to fail over an answer the tool could not use, and that failure is what stopped
+// an approval. It no longer fails, so the finding itself has to.
+func TestResidualApproveRefusesAFindingWhoseExpertAnswerCouldNotBeUsed(t *testing.T) {
+	v := newValidator(&scriptedLLM{fallback: `{"reason":"looks fine"}`}, config.Validation{Enabled: true})
+	claim := Finding{Path: "a.go", Line: 4, Severity: "info", Class: "correctness", Title: "doc"}
+	kept, _, failures := v.validateWithCoverage(context.Background(), []Finding{claim}, map[string]string{"a.go": "package a\n"})
+	if len(failures) != 0 || len(kept) != 1 || !kept[0].AnswerUnusable() {
+		t.Fatalf("setup: failures %+v kept %+v, want one finding marked unusable and no failed stage", failures, kept)
+	}
+
+	r := &Report{Findings: kept, ResidualApprove: true}
+	if got := reviewEvent(r, residualApproving(config.SeverityInfo)); got != vcs.EventComment {
+		t.Errorf("event = %q, want comment: nobody settled the finding", got)
+	}
+	if residualJudgeEligible(r, residualApproving(config.SeverityInfo)) {
+		t.Error("the judge was asked to approve a review with a finding no expert settled")
 	}
 }

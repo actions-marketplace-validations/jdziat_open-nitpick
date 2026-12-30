@@ -2,6 +2,7 @@ package evals
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -10,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // dumpFixtureNames returns two real corpus fixture names.
@@ -394,7 +395,7 @@ func TestRejudgeReportShowsBothRankingsAndTheVendorCohort(t *testing.T) {
 	}
 	// It was first under the baseline judge and must not be first under the new
 	// one, or the report is hiding the only thing it exists to show.
-	if !strings.Contains(openai, "-1") {
+	if fields := strings.Fields(openai); len(fields) == 0 || fields[len(fields)-1] != "-1" {
 		t.Errorf("the openai row shows no rank movement after its precision inverted: %q", openai)
 	}
 
@@ -750,7 +751,7 @@ func TestRejudgeReportKeepsPhantomVerdictsOutOfPrecision(t *testing.T) {
 		t.Errorf("PHAN is %q, want 2: the invented verdicts are counted nowhere in the row, so the "+
 			"failure is visible only to a reader who scrolls to the notes", got)
 	}
-	if !strings.Contains(report, "about a finding that does not exist") {
+	if !strings.Contains(report, "the new judge returned 2 verdict(s) about a finding that does not exist") {
 		t.Error("no note explains the PHAN cell, so a reader cannot tell an inventing judge from a " +
 			"formatting artefact")
 	}
@@ -929,5 +930,35 @@ func TestRejudgeSubmitsSilentGroups(t *testing.T) {
 	}
 	if outcomes[1].Result == nil {
 		t.Error("the silent group has no result, so it is dropped from the new judge's side only")
+	}
+}
+
+// A cancelled run must not submit the groups still queued. Each one says why it was not
+// judged, so the report drops it as a failure instead of reading it as a judge that had no
+// verdicts for the group.
+func TestARejudgeCancelledBeforeItStartsJudgesNothingAndNamesTheCancellationOnEveryGroup(t *testing.T) {
+	groups := make([]RejudgeGroup, 0, 50)
+	for i := range 50 {
+		groups = append(groups, RejudgeGroup{
+			Model: "m/a", Run: 1, Fixture: fixtureByName(t, "go-nil-deref"),
+			Findings: []review.Finding{{Path: "a.go", Line: 10 + i, Severity: "error", Title: "t"}},
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	judge := &fakeJudge{}
+
+	outcomes := Rejudge(ctx, judge, config.DefaultPersona(), groups, 4)
+
+	if len(judge.seen) != 0 {
+		t.Errorf("the judge was asked about %d group(s) after the run was cancelled", len(judge.seen))
+	}
+	for i, o := range outcomes {
+		if !errors.Is(o.Err, context.Canceled) || o.Result != nil {
+			t.Fatalf("outcome %d: err = %v, result = %v, want the cancellation and no result", i, o.Err, o.Result)
+		}
+		if o.Group.Fixture.Name == "" {
+			t.Fatalf("outcome %d lost its group, so a report cannot say which one was not judged", i)
+		}
 	}
 }

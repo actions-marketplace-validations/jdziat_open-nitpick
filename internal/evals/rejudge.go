@@ -41,6 +41,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nitpick-oss/nitpick/internal/sem"
 	"io"
 	"os"
 	"path/filepath"
@@ -49,8 +50,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // EnvRejudgeDump names an existing dump file to re-judge.
@@ -264,6 +265,12 @@ func silentSuffix(silent bool) string {
 // keyed on position and a silently-shifted list produces a full set of
 // plausible, wrong verdict pairings.
 func GroupDump(records []DumpRecord) ([]RejudgeGroup, []string, error) {
+	for _, record := range records {
+		if record.Measurement != nil && record.Measurement.Failure != "" {
+			return nil, nil, fmt.Errorf("sample %s/%s/%d failed: %s; cannot rejudge it as silence",
+				record.Model, record.Fixture, record.Run, record.Measurement.Failure)
+		}
+	}
 	known := map[string]Fixture{}
 	for _, f := range AllFixtures() {
 		known[f.Name] = f
@@ -706,8 +713,8 @@ func Rejudge(ctx context.Context, judge rejudger, persona config.Persona, groups
 	}
 
 	var (
-		wg  sync.WaitGroup
-		sem = make(chan struct{}, concurrency)
+		wg    sync.WaitGroup
+		slots = make(chan struct{}, concurrency)
 	)
 
 	for i, g := range groups {
@@ -715,10 +722,16 @@ func Rejudge(ctx context.Context, judge rejudger, persona config.Persona, groups
 
 		go func(i int, g RejudgeGroup) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
 			out[i].Group = g
+
+			// A cancelled run stops here and says so in the outcome, so a group
+			// that was never judged is not read as one the judge had no verdicts for.
+			release, err := sem.Acquire(ctx, slots)
+			if err != nil {
+				out[i].Err = err
+				return
+			}
+			defer release()
 
 			// The group's own persona when it has one, the caller's otherwise.
 			// A dump carries none and the report says the voice section of the

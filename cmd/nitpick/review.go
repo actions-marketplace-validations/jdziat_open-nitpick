@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,13 +15,14 @@ import (
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/linters"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/practices"
-	"github.com/jdziat/open-nitpick/internal/prompt"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/linters"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/md"
+	"github.com/nitpick-oss/nitpick/internal/practices"
+	"github.com/nitpick-oss/nitpick/internal/prompt"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // reviewFlags holds the review command's options.
@@ -32,23 +34,162 @@ type reviewFlags struct {
 	head                string
 	instruction         string
 	failOn              string
+	maxRounds           int
+	stopAt              string
 	dryRun              bool
 	skipDraft           bool
 	allowDegradedTriage bool
+	mergeRisk           bool
 	verbose             bool
 	logFormat           string
+	format              string
 	noLinters           bool
 	full                bool
+	swarmPeers          int
+	dumpContract        bool
+	notary              notaryFlags
+	insights            insightsFlags
+	gateway             gatewayFlags
 
-	// Pull request selection. When unset, these are read from the GitHub
-	// Actions environment.
-	owner    string
-	repoName string
-	pr       int
+	// Pull request selection. When unset, these are read from the CI
+	// environment (GitHub Actions or GitLab CI).
+	vcsProvider string
+	owner       string
+	repoName    string
+	pr          int
 }
 
+// scopedReview runs a review under a command's scope. It is a variable so a
+// test can observe what runReview passes it.
+var scopedReview = reviewWithScope
+
 func runReview(ctx context.Context, args []string) error {
-	return reviewWithScope(ctx, "review", args, nil, nil)
+	return scopedReview(ctx, "review", args, applyReviewScope, configureReview)
+}
+
+// defaultReviewMaxTurns and defaultReviewConfidenceFloor are the measured
+// defaults for everyday nitpick review: partitioned fast exploration with
+// reasoning off over up to five turns, a 0.70 confidence floor, and
+// medium-reasoning critique. Explicit review.deep settings override them.
+// See docs/findings.md.
+const (
+	defaultReviewMaxTurns        = 5
+	defaultReviewConfidenceFloor = 0.70
+)
+
+// applyReviewScope configures nitpick review as the compact multi-agent
+// reviewer (partitioned up-to-3-shard sweep + security with reasoning off,
+// five turns, 0.70 confidence floor, medium-reasoning critique) unless the
+// engineering profile is selected. Explicit operator settings under
+// review.deep, review.critique, models.*.reasoning, models.*.temperature, or
+// review batch limits are kept.
+func applyReviewScope(cfg *config.Config) {
+	// The engineering profile packs its design tasks by the configured request
+	// limits and validates them under its own expert pipeline, so it keeps its
+	// limits, critique setting, and single-pass engine.
+	if cfg.Practices.Profile == "engineering" {
+		return
+	}
+	applyDeepReviewScope(cfg)
+	builtin := config.Defaults().Review.Deep
+	if !cfg.HasExplicit("review.deep.max_turns") && cfg.Review.Deep.MaxTurns == builtin.MaxTurns {
+		cfg.Review.Deep.MaxTurns = defaultReviewMaxTurns
+	}
+	if !cfg.HasExplicit("review.deep.confidence_floor") && cfg.Review.Deep.ConfidenceFloor == builtin.ConfidenceFloor {
+		cfg.Review.Deep.ConfidenceFloor = defaultReviewConfidenceFloor
+	}
+	// Honor an explicit review.critique: false from operators who disabled
+	// critique before review switched to the multi-turn engine, unless they
+	// configured review.deep.critique directly.
+	if cfg.Review.Critique != nil && !*cfg.Review.Critique && !cfg.HasExplicit("review.deep.critique") {
+		cfg.Review.Deep.Critique = false
+	}
+	// Honor explicit model reasoning or temperature overrides when review.deep
+	// did not specify its own; otherwise run the parallel exploration agents
+	// with reasoning off while deepCritique keeps medium reasoning for precision.
+	if !cfg.HasExplicit("review.deep.reasoning") {
+		switch {
+		case cfg.HasExplicit("models.review.reasoning") && cfg.Models.Review != nil && cfg.Models.Review.Reasoning != "":
+			cfg.Review.Deep.Reasoning = cfg.Models.Review.Reasoning
+		case cfg.HasExplicit("models.default.reasoning") && cfg.Models.Default.Reasoning != "":
+			cfg.Review.Deep.Reasoning = cfg.Models.Default.Reasoning
+		case cfg.Review.Deep.Reasoning == builtin.Reasoning:
+			cfg.Review.Deep.Reasoning = config.ReasoningOff
+		}
+	}
+	if !cfg.HasExplicit("review.deep.temperature") {
+		if cfg.HasExplicit("models.review.temperature") && cfg.Models.Review != nil && cfg.Models.Review.Temperature != nil {
+			cfg.Review.Deep.Temperature = *cfg.Models.Review.Temperature
+		} else if cfg.HasExplicit("models.default.temperature") && cfg.Models.Default.Temperature != nil {
+			cfg.Review.Deep.Temperature = *cfg.Models.Default.Temperature
+		}
+	}
+}
+
+// isExplicitEngineering reports whether the CLI -profile engineering flag
+// activated the engineering profile, distinct from an untrusted checkout
+// config setting practices.profile: engineering.
+func isExplicitEngineering(p review.PolicyResolver) bool {
+	ep, ok := p.(*engineeringReviewPolicy)
+	return ok && ep.explicit
+}
+
+// configureReview enables the multi-agent engine (except under the engineering
+// profile) and keeps both the scope and engine.Deep synchronized with the
+// accepted policy after base-policy resolution.
+func configureReview(engine *review.Engine) {
+	explicitEngineering := isExplicitEngineering(engine.Policy)
+	engineering := explicitEngineering || (engine.Config != nil && engine.Config.Practices.Profile == "engineering")
+	engine.Deep = !engineering
+	engine.CompactDeep = !engineering
+	engine.Policy = reviewScoped{inner: engine.Policy, explicitEngineering: explicitEngineering}
+	engine.OnPolicy = func(e *review.Engine, policy *config.Config) error {
+		acceptedEngineering := explicitEngineering || (policy != nil && policy.Practices.Profile == "engineering")
+		e.Deep = !acceptedEngineering
+		e.CompactDeep = !acceptedEngineering
+		return nil
+	}
+}
+
+// profileForScope tells the scope that -profile engineering selected the
+// engineering profile. The profile policy treats the flag and the
+// practices.profile setting alike, but it runs after the scope, which would
+// otherwise see neither.
+func profileForScope(command, profile string, cfg *config.Config) {
+	if command == "review" && profile == "engineering" {
+		cfg.Practices.Profile = "engineering"
+	}
+}
+
+// reviewScoped applies the review scope to a policy resolved for one pull
+// request. The engine replaces its whole Config with the resolver's answer, so
+// a scope applied only to the loaded one is lost on exactly the change that
+// edits the configuration.
+type reviewScoped struct {
+	inner review.PolicyResolver
+	// explicitEngineering is true only when the trusted CLI -profile flag
+	// selected the engineering profile. An untrusted checkout's
+	// practices.profile must never suppress scoping of a resolved base policy
+	// that did not select the engineering profile.
+	explicitEngineering bool
+}
+
+// ResolvePolicy applies the review scope to the resolved policy without
+// changing the original.
+func (r reviewScoped) ResolvePolicy(ctx context.Context, ref vcs.Ref, pr *vcs.PullRequest, changed []string) (*config.Config, bool, error) {
+	if r.inner == nil {
+		return nil, false, nil
+	}
+	cfg, modified, err := r.inner.ResolvePolicy(ctx, ref, pr, changed)
+	if cfg == nil {
+		return nil, modified, err
+	}
+	if r.explicitEngineering || cfg.Practices.Profile == "engineering" {
+		return cfg, modified, err
+	}
+	scoped := *cfg
+	applyReviewScope(&scoped)
+	return &scoped, modified, err
 }
 
 // reviewWithScope loads operator settings and applies a command-specific scope.
@@ -65,16 +206,28 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 	fs.StringVar(&f.head, "head", "", "head revision (default: the working tree)")
 	fs.StringVar(&f.instruction, "instruction", "", "extra instruction for this run only")
 	fs.StringVar(&f.failOn, "fail-on", "", "override review.fail_on (nit, info, warning, error, critical, none)")
-	fs.StringVar(&f.owner, "owner", "", "GitHub repository owner")
-	fs.StringVar(&f.repoName, "repo-name", "", "GitHub repository name")
-	fs.IntVar(&f.pr, "pr", 0, "pull request number to review and comment on")
+	fs.IntVar(&f.maxRounds, "max-rounds", -1, "override review.max_rounds: stop calling a model once this many complete reviews are on the pull request (0 is no limit)")
+	fs.StringVar(&f.stopAt, "stop-at", "", "override review.stop_at: report the series settled when nothing at or above this severity remains")
+	fs.StringVar(&f.vcsProvider, "vcs", "auto", "forge provider: auto, github, gitlab, bitbucket, or azuredevops")
+	fs.StringVar(&f.owner, "owner", "", "repository owner or namespace")
+	fs.StringVar(&f.repoName, "repo-name", "", "repository name")
+	fs.IntVar(&f.pr, "pr", 0, "pull/merge request number to review and comment on")
 	fs.BoolVar(&f.dryRun, "dry-run", false, "print the review instead of publishing it")
 	fs.BoolVar(&f.skipDraft, "skip-draft", false, "do nothing when the pull request is a draft")
-	fs.BoolVar(&f.allowDegradedTriage, "allow-degraded-triage", false, "publish and gate on the findings when only triage failed, reporting result=degraded instead of exiting 2")
+	fs.BoolVar(&f.allowDegradedTriage, "allow-degraded-triage", false, "publish and gate on the findings when only triage or the critique failed, reporting result=degraded instead of exiting 2")
+	fs.BoolVar(&f.mergeRisk, "merge-risk", false, "include merge risk score, visual graphic, and Risk Details section in the review summary")
 	fs.BoolVar(&f.noLinters, "no-linters", false, "skip linters even when configured")
 	fs.BoolVar(&f.full, "full", false, "review the whole change even if an earlier run reviewed part of it (no incremental narrowing)")
 	fs.BoolVar(&f.verbose, "v", false, "verbose logging")
 	fs.StringVar(&f.logFormat, "log-format", "text", "log format: text or json")
+	// improve prints locally and never publishes, so there is no review for a
+	// notary to certify and these flags would name something it cannot do.
+	if name != "improve" {
+		f.notary.register(fs)
+		f.insights.register(fs)
+	}
+	f.gateway.register(fs)
+	fs.StringVar(&f.format, "format", "text", "output: text prints the review, json prints the result and published findings as one JSON object")
 
 	// improve only. review generates at config.GenerationLevel whatever the
 	// configured level says, so a level flag there would name something the
@@ -83,6 +236,10 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 		fs.StringVar(&level, "level", string(config.NitpickPedantic), "how wide to generate: minimal, normal, pedantic")
 		fs.BoolVar(&slop, "slop", true, "include the slop class")
 	}
+	if name == "swarm-review" {
+		fs.IntVar(&f.swarmPeers, "peers", defaultSwarmPeers, "number of peer reviewers sharing the async message board")
+		fs.BoolVar(&f.dumpContract, "dump-contract", false, "print the swarm system prompt and tool schemas as JSON and exit")
+	}
 
 	fs.Usage = func() {
 		switch name {
@@ -90,8 +247,12 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 			fmt.Fprintln(os.Stderr, "Usage: nitpick improve [flags]\n\nThe wider pass: the classes a normal review filters out. Reviews the working tree by default.\n\nFlags:")
 		case "fast-review":
 			fmt.Fprintln(os.Stderr, "Usage: nitpick fast-review [flags]\n\nReviews changed diffs concurrently and reports the ten highest-ranked findings.\n\nFlags:")
+		case "deep-review":
+			fmt.Fprintln(os.Stderr, "Usage: nitpick deep-review [flags]\n\nReviews each pull request whole with a general and a security agent over up to ten turns, then withholds findings below a confidence floor or that a critique finds unsupported. Configured under review.deep.\n\nFlags:")
+		case "swarm-review":
+			fmt.Fprintln(os.Stderr, "Usage: nitpick swarm-review [-peers N] [flags]\n\nReviews each pull request with N peer agents coordinating over a shared asynchronous message board (post_message, read_board, swarm_wait) before critique.\n\nFlags:")
 		default:
-			fmt.Fprintln(os.Stderr, "Usage: nitpick review [flags]\n\nReviews the working tree by default.\n\nFlags:")
+			fmt.Fprintln(os.Stderr, "Usage: nitpick review [flags]\n\nReviews the working tree by default with parallel repository-reading agents (partitioned sweep + security, five turns, reasoning off) followed by a medium-reasoning critique. Configured under review.deep.\n\nFlags:")
 		}
 		fs.PrintDefaults()
 	}
@@ -102,8 +263,8 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 	if f.profile != "" && f.profile != "engineering" {
 		return fmt.Errorf("unknown profile %q", f.profile)
 	}
-	if name == "fast-review" && f.profile != "" {
-		return errors.New("fast-review does not support -profile engineering; run review -profile engineering for the full assessment")
+	if (name == "fast-review" || name == "deep-review" || name == "swarm-review") && f.profile != "" {
+		return fmt.Errorf("%s does not support -profile engineering; run review -profile engineering for the full assessment", name)
 	}
 
 	// Go's flag package stops at the first non-flag argument and leaves the
@@ -112,6 +273,22 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 	// nothing, which is how -fail-on went missing in CI.
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q (flags must precede positional arguments)", fs.Arg(0))
+	}
+
+	// -1 is the flag's way of saying "absent"; any other negative was typed,
+	// and reading it as absent would quietly hand the decision to the config.
+	maxRoundsSet := false
+	fs.Visit(func(fl *flag.Flag) { maxRoundsSet = maxRoundsSet || fl.Name == "max-rounds" })
+	if maxRoundsSet && f.maxRounds < 0 {
+		return fmt.Errorf("invalid -max-rounds %d (0 lifts the limit)", f.maxRounds)
+	}
+	// "none" is accepted here, unlike in the configuration: it is how one run
+	// turns off a configured stop_at, as -max-rounds 0 does for the limit.
+	if f.format != "text" && f.format != "json" {
+		return fmt.Errorf("invalid -format %q (text, json)", f.format)
+	}
+	if sev := config.Severity(f.stopAt); f.stopAt != "" && !sev.IsFinding() && sev.String() != string(config.SeverityNone) {
+		return fmt.Errorf("invalid -stop-at %q (none, nit, info, warning, error, critical)", f.stopAt)
 	}
 
 	// Before the config is read, so a mistyped flag is answered as a mistyped
@@ -125,6 +302,15 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 
 		if err := refusePublishing(&f, vcs.Ref{}); err != nil {
 			return err
+		}
+	}
+
+	if name == "swarm-review" {
+		if f.dumpContract {
+			return dumpSwarmContract()
+		}
+		if f.swarmPeers <= 0 {
+			return fmt.Errorf("invalid -peers %d (must be positive)", f.swarmPeers)
 		}
 	}
 
@@ -153,8 +339,12 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 	if f.full {
 		cfg.Review.Incremental = false
 	}
+	profileForScope(name, f.profile, cfg)
 	if scope != nil {
 		scope(cfg)
+	}
+	if f.mergeRisk {
+		cfg.Review.MergeRisk = true
 	}
 	if name == "improve" {
 		cfg.Persona.Nitpick = config.NitpickLevel(level)
@@ -201,6 +391,14 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 		}
 	}
 
+	f.insights.repoDir = repo
+	f.insights.useServer(cfg, log)
+	if err := f.insights.check(); err != nil {
+		return err
+	}
+	if _, _, err := f.gateway.route(); err != nil {
+		return err
+	}
 	provider, ref, err := selectProvider(&f, repo)
 	if err != nil {
 		return err
@@ -226,16 +424,60 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 	if configure != nil {
 		configure(engine)
 	}
+	if name == "swarm-review" {
+		configureSwarmPeers(engine, f.swarmPeers)
+	}
+	if f.mergeRisk {
+		prev := engine.OnPolicy
+		engine.OnPolicy = func(e *review.Engine, policy *config.Config) error {
+			if prev != nil {
+				if err := prev(e, policy); err != nil {
+					return err
+				}
+			}
+			if policy != nil && !policy.HasExplicit("review.merge_risk") {
+				policy.Review.MergeRisk = true
+			}
+			return nil
+		}
+	}
 
+	startedAt := time.Now()
 	report, err := engine.Review(ctx, ref)
+	if engine.ModelCalls != nil {
+		if report == nil {
+			report = &review.Report{}
+		}
+		report.ModelCalls = engine.ModelCalls()
+	}
 	if err == nil && report.Skipped != "" {
 		fmt.Fprintln(os.Stderr, report.Skipped)
 		actions.setOutputs(resultSkipped, nil)
 		actions.writeSummary(resultSkipped, nil, nil, ref, report.Skipped)
+		if f.format == "json" {
+			return writeJSONReport(os.Stdout, resultSkipped, report)
+		}
 		return nil
+	}
+	renderCfg := cfg
+	if report != nil && report.Policy.Config != nil {
+		renderCfg = report.Policy.Config
 	}
 	var note string
 	switch {
+	case err == nil && report.Unofficial:
+		// Reviewed, not posted. The findings are the operator's to read, and the
+		// gate below still applies: unofficial describes the record, not the
+		// result.
+		note = "UNOFFICIAL: no notary kept this review's record, so it was not posted; the review is below instead."
+		fmt.Fprintln(os.Stderr, note)
+		if actions.active() {
+			fmt.Printf("::warning::nitpick: %s\n", note)
+		}
+		if perr := (&dryRunProvider{source: provider, out: textOut(&f)}).PublishReview(ctx, ref,
+			review.Render(report, report.Files, renderCfg)); perr != nil {
+			log.Warn("could not print the unofficial review", "error", perr)
+		}
 	case err == nil:
 	case errors.Is(err, review.ErrPublish) && report != nil:
 		// The review happened; only the delivery failed. Print it where the
@@ -249,14 +491,33 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 		note = reason + "; the review is below instead."
 		log.Warn("could not publish the review; printing it instead", "error", err)
 		if actions.active() {
-			fmt.Printf("::warning::open-nitpick: %s\n", reason)
+			fmt.Printf("::warning::nitpick: %s\n", reason)
 		}
-		if perr := (&dryRunProvider{source: provider, out: os.Stdout}).PublishReview(ctx, ref,
-			review.Render(report, report.Files, cfg)); perr != nil {
+		if perr := (&dryRunProvider{source: provider, out: textOut(&f)}).PublishReview(ctx, ref,
+			review.Render(report, report.Files, renderCfg)); perr != nil {
 			log.Warn("could not print the review either", "error", perr)
 		}
+	case errors.Is(err, review.ErrRoundLimit) && report != nil && report.Rounds != nil:
+		// No model ran. What is left to say is what still stands, so the
+		// caller can tell "stopped" from "clean" and see what was unresolved.
+		printRoundLimit(report)
+		actions.setOutputs(resultLimit, report)
+		actions.writeSummary(resultLimit, report, nil, ref, roundLimitNote(report.Rounds))
+		reportInsights(ctx, &f.insights, cfg, repo, log, resultLimit, report, ref, startedAt)
+		if f.format == "json" {
+			if werr := writeJSONReport(os.Stdout, resultLimit, report); werr != nil {
+				return errors.Join(errRoundLimit, werr)
+			}
+		}
+		return errRoundLimit
 	default:
-		actions.setOutputs(resultError, nil)
+		actions.setOutputs(resultError, report)
+		reportInsights(ctx, &f.insights, cfg, repo, log, resultError, report, ref, startedAt)
+		if f.format == "json" {
+			if werr := writeJSONReport(os.Stdout, resultError, report); werr != nil {
+				return errors.Join(err, werr)
+			}
+		}
 		return err
 	}
 
@@ -269,15 +530,45 @@ func reviewWithScope(ctx context.Context, name string, args []string, scope func
 	printOverruled(report)
 
 	failGate := gate(report, f.failOn, cfg)
-	result := resultFor(report, failGate)
-	if result == resultError && f.allowDegradedTriage {
-		result = allowDegradedTriage(report, failGate)
+	result := classify(report, failGate, f.allowDegradedTriage)
+	printIncomplete(os.Stderr, result, report)
+	if report.Rounds != nil {
+		fmt.Fprintln(os.Stderr, report.Rounds)
 	}
-	rendered := review.Render(report, report.Files, cfg)
+	rendered := review.Render(report, report.Files, renderCfg)
 	actions.setOutputs(result, report)
 	actions.writeSummary(result, report, &rendered, ref, note)
+	reportInsights(ctx, &f.insights, cfg, repo, log, result, report, ref, startedAt)
+	if f.format == "json" {
+		if err := writeJSONReport(os.Stdout, result, report); err != nil {
+			return err
+		}
+	}
 
 	return exitFor(result)
+}
+
+// reportInsights sends a finished review to the insights server, when one was
+// named. The review has been published and printed by now, so a failure here is a
+// warning: a data point that did not arrive must not fail a build that passed.
+// A review with no report, which is one that failed before it began, has nothing
+// to send.
+func reportInsights(ctx context.Context, f *insightsFlags, cfg *config.Config, repoDir string, log *slog.Logger, result actionResult, report *review.Report, ref vcs.Ref, at time.Time) {
+	if f.url == "" || report == nil {
+		return
+	}
+	out := buildJSONReport(result, report)
+	enrichInsightsReport(&out, cfg, repoDir, report, log)
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		log.Warn("could not encode the report for the insights server", "error", err)
+		return
+	}
+	if err := f.post(ctx, encoded, ref, at); err != nil {
+		log.Warn("could not report to the insights server", "error", err)
+		return
+	}
+	log.Info("reported to the insights server", "url", f.url, "repo", f.repoName(ref))
 }
 
 // exitFor turns a classification into the error the process exits on.
@@ -293,6 +584,8 @@ func exitFor(result actionResult) error {
 		return errFindings
 	case resultError:
 		return errIncomplete
+	case resultLimit:
+		return review.ErrRoundLimit
 	default:
 		return nil
 	}
@@ -336,21 +629,43 @@ func newEngine(ctx context.Context, f *reviewFlags, repo string, cfg *config.Con
 	// clients built here from cfg would let a change that edits .nitpick.yaml
 	// still choose what reviews it. Both are arguments rather than fields
 	// because a review without them means something other than a review.
+	//
+	// The gateway comes from cfg or explicit CLI flags for the same reason: whether requests go
+	// through the server is the operator's setting, and a change's policy never carries it.
+	ctx, err := gatewayContextWithFlags(ctx, cfg, f.gateway, log, openStore(), time.Now())
+	if err != nil {
+		return nil, err
+	}
 	engine := review.NewEngine(cfg, provider,
 		&config.BasePolicy{RepoRoot: repo, Loaded: cfg, Provider: provider},
 		func(policy *config.Config) (*llm.Roles, error) { return llm.BuildRolesContext(ctx, policy) },
 		log)
+	// From the file the operator loaded, not the policy a change resolved: where
+	// traces go is not something a pull request gets to choose.
+	tracer, err := tracerFor(cfg.Observability, log)
+	if err != nil {
+		return nil, err
+	}
+	engine.Tracer = tracer
+	if f.insights.url != "" {
+		engine.AutoLearnings = f.insights.fetchAutoLearnings
+	}
 	var usage engineeringUsage
 	buildModels := engine.Models
 	engine.Models = func(policy *config.Config) (*llm.Roles, error) {
 		usage.reset()
 		roles, err := buildModels(config.WithReviewModelOverrides(policy, nil))
-		if err == nil && (f.profile == "engineering" || policy.Practices.Profile == "engineering") {
+		if err == nil {
 			usage.attach(roles)
+			if tracer != nil {
+				roles.UseTracer(tracer)
+			}
 		}
 		return roles, err
 	}
 	engine.ModelUsage = usage.snapshot
+	engine.ModelCalls = usage.calls
+	engine.ObserveCall = usage.observe
 	engine.Instruction = f.instruction
 	engine.Policy = &engineeringReviewPolicy{source: engine.Policy, loaded: cfg, explicit: f.profile == "engineering", selected: func() {
 		engine.Instruction = engineeringPrompt + "\n" + f.instruction
@@ -367,7 +682,13 @@ func newEngine(ctx context.Context, f *reviewFlags, repo string, cfg *config.Con
 	}
 	engine.SkipDraft = f.skipDraft
 	engine.Full = f.full
+	engine.Rounds = roundsOverride(f)
 	engine.Resume = true
+	engine.RepoRoot = repo
+	f.notary.useServer(cfg, log)
+	if err := f.notary.apply(engine); err != nil {
+		return nil, err
+	}
 
 	// Built per review from the resolved policy for the same reason. The
 	// analyzers read review.ignore themselves, so a change that edits.
@@ -473,6 +794,36 @@ func printLinters(report *review.Report) {
 	}
 }
 
+// printIncomplete names what made a review incomplete, so the error that ends the run has its
+// cause in the same log. exitFor says only that the review did not complete, and the stage list
+// otherwise reaches the pull request comment and the job summary but not the output a failed run
+// is read from. The causes are the ones incompleteCauses lists, the same list the JSON report and
+// the hub carry, so a run that failed with no stage or file to blame still says why.
+func printIncomplete(w io.Writer, result actionResult, report *review.Report) {
+	causes := incompleteCauses(result, report)
+	var unread []string
+	for _, c := range causes {
+		if c.Kind == "unread" {
+			unread = append(unread, c.Name)
+		}
+	}
+	if len(unread) > 0 {
+		_, _ = fmt.Fprintf(w, "Not reviewed (a batch failed): %s.\n", strings.Join(unread, ", "))
+	}
+	for _, c := range causes {
+		switch c.Kind {
+		case "stage":
+			_, _ = fmt.Fprintf(w, "Stage did not complete: %s (%s).\n", c.Name, c.Detail)
+		case "practices":
+			_, _ = fmt.Fprintf(w, "Practices evidence incomplete: %s.\n", c.Detail)
+		case "skipped":
+			_, _ = fmt.Fprintf(w, "Not reviewed (%s): %s.\n", c.Detail, c.Name)
+		case "result":
+			_, _ = fmt.Fprintf(w, "Review did not complete: %s.\n", c.Detail)
+		}
+	}
+}
+
 // printOverruled reports the findings a domain expert kept off the pull
 // request.
 //
@@ -485,7 +836,7 @@ func printOverruled(report *review.Report) {
 		return
 	}
 
-	fmt.Fprintf(os.Stderr, "%d finding(s) withheld after a domain expert disagreed:\n", len(report.Overruled))
+	fmt.Fprintf(os.Stderr, "%d finding(s) withheld %s:\n", len(report.Overruled), report.WithheldCause())
 	for _, r := range report.Overruled {
 		cited := ""
 		if r.Cited != "" {
@@ -512,10 +863,10 @@ func printOverruled(report *review.Report) {
 // request is still read from GitHub, and the review is printed instead of
 // posted, so a misconfigured CI job cannot post while someone is testing.
 func selectProvider(f *reviewFlags, repo string) (vcs.Provider, vcs.Ref, error) {
-	local := vcs.NewLocal(repo, os.Stdout)
+	local := vcs.NewLocal(repo, textOut(f))
 	localRef := vcs.Ref{Base: f.base, Head: f.head}
 
-	ref, wantsPR, err := resolvePullRequest(f)
+	ref, detectedForge, wantsPR, err := resolvePullRequest(f)
 	if err != nil {
 		return nil, vcs.Ref{}, err
 	}
@@ -525,11 +876,11 @@ func selectProvider(f *reviewFlags, repo string) (vcs.Provider, vcs.Ref, error) 
 	// review of the wrong code.
 	if f.dryRun {
 		if wantsPR {
-			gh, err := githubProvider(repo)
+			p, err := remoteProvider(repo, f.vcsProvider, detectedForge)
 			if err != nil {
 				return nil, vcs.Ref{}, err
 			}
-			return &dryRunProvider{source: gh, out: os.Stdout}, ref, nil
+			return &dryRunProvider{source: p, out: textOut(f)}, ref, nil
 		}
 		return local, localRef, nil
 	}
@@ -538,11 +889,76 @@ func selectProvider(f *reviewFlags, repo string) (vcs.Provider, vcs.Ref, error) 
 		return local, localRef, nil
 	}
 
-	gh, err := githubProvider(repo)
+	p, err := remoteProvider(repo, f.vcsProvider, detectedForge)
 	if err != nil {
 		return nil, vcs.Ref{}, err
 	}
-	return gh, ref, nil
+	return p, ref, nil
+}
+
+func remoteProvider(repo, kind, detectedForge string) (vcs.Provider, error) {
+	selected := strings.ToLower(strings.TrimSpace(kind))
+	if selected == "" || selected == "auto" {
+		switch {
+		case detectedForge != "":
+			selected = detectedForge
+		case os.Getenv("GITLAB_CI") == "true" && os.Getenv("GITHUB_ACTIONS") != "true":
+			selected = "gitlab"
+		case os.Getenv("BITBUCKET_BUILD_NUMBER") != "" && os.Getenv("GITHUB_ACTIONS") != "true":
+			selected = "bitbucket"
+		case os.Getenv("TF_BUILD") == "True" && os.Getenv("GITHUB_ACTIONS") != "true":
+			selected = "azuredevops"
+		default:
+			selected = "github"
+		}
+	}
+	switch selected {
+	case "github":
+		return githubProvider(repo)
+	case "gitlab":
+		return gitlabProvider()
+	case "bitbucket":
+		return bitbucketProvider()
+	case "azuredevops":
+		return azureDevOpsProvider()
+	default:
+		return nil, fmt.Errorf("unknown -vcs provider %q (want auto, github, gitlab, bitbucket, or azuredevops)", kind)
+	}
+}
+
+func gitlabProvider() (*vcs.GitLab, error) {
+	return vcs.NewGitLab(vcs.GitLabOptions{
+		Token:    firstNonEmpty(os.Getenv("NITPICK_GITLAB_TOKEN"), os.Getenv("GITLAB_TOKEN")),
+		BaseURL:  firstNonEmpty(os.Getenv("GITLAB_API_URL"), os.Getenv("CI_API_V4_URL")),
+		BotLogin: os.Getenv("NITPICK_BOT_LOGIN"),
+	})
+}
+
+func bitbucketProvider() (*vcs.Bitbucket, error) {
+	return vcs.NewBitbucket(vcs.BitbucketOptions{
+		Token:       os.Getenv("NITPICK_BITBUCKET_TOKEN"),
+		Username:    os.Getenv("NITPICK_BITBUCKET_USERNAME"),
+		AppPassword: os.Getenv("NITPICK_BITBUCKET_APP_PASSWORD"),
+		BaseURL:     os.Getenv("NITPICK_BITBUCKET_API_URL"),
+	})
+}
+
+func azureDevOpsProvider() (*vcs.AzureDevOps, error) {
+	pat := os.Getenv("NITPICK_AZURE_DEVOPS_TOKEN")
+	oauth := os.Getenv("SYSTEM_ACCESSTOKEN")
+	tok := pat
+	bearer := false
+	if strings.TrimSpace(tok) == "" && strings.TrimSpace(oauth) != "" {
+		tok = oauth
+		bearer = true
+	}
+	return vcs.NewAzureDevOps(vcs.AzureDevOpsOptions{
+		Token:      tok,
+		Bearer:     bearer,
+		BaseURL:    firstNonEmpty(os.Getenv("NITPICK_AZURE_DEVOPS_URL"), os.Getenv("SYSTEM_TEAMFOUNDATIONCOLLECTIONURI")),
+		Project:    firstNonEmpty(os.Getenv("NITPICK_AZURE_DEVOPS_PROJECT"), os.Getenv("SYSTEM_TEAMPROJECT")),
+		ReviewerID: os.Getenv("NITPICK_AZURE_DEVOPS_REVIEWER_ID"),
+	})
 }
 
 // githubProvider builds the GitHub provider from the environment. App
@@ -652,17 +1068,70 @@ func (d *dryRunProvider) PublishReview(_ context.Context, ref vcs.Ref, review vc
 // a local review: `-pr 42` that quietly reviews the working tree instead is
 // worse than a failure, because the output looks like a real review of the
 // wrong thing.
-func resolvePullRequest(f *reviewFlags) (vcs.Ref, bool, error) {
+func resolvePullRequest(f *reviewFlags) (vcs.Ref, string, bool, error) {
+	explicit := strings.ToLower(strings.TrimSpace(f.vcsProvider))
 	if f.pr > 0 && f.owner != "" && f.repoName != "" {
-		return vcs.Ref{Owner: f.owner, Repo: f.repoName, Number: f.pr}, true, nil
+		forge := ""
+		if explicit != "" && explicit != "auto" {
+			forge = explicit
+		}
+		return vcs.Ref{Owner: f.owner, Repo: f.repoName, Number: f.pr}, forge, true, nil
 	}
 
-	env, ok := vcs.RefFromEnv(nil)
-	if ok {
-		if f.pr > 0 {
-			env.Number = f.pr
+	switch explicit {
+	case "gitlab":
+		if env, ok := vcs.GitLabRefFromEnv(nil); ok {
+			if f.pr > 0 {
+				env.Number = f.pr
+			}
+			return env, "gitlab", true, nil
 		}
-		return env, true, nil
+	case "bitbucket":
+		if env, ok := vcs.BitbucketRefFromEnv(nil); ok {
+			if f.pr > 0 {
+				env.Number = f.pr
+			}
+			return env, "bitbucket", true, nil
+		}
+	case "azuredevops":
+		if env, ok := vcs.AzureDevOpsRefFromEnv(nil); ok {
+			if f.pr > 0 {
+				env.Number = f.pr
+			}
+			return env, "azuredevops", true, nil
+		}
+	case "github":
+		if env, ok := vcs.RefFromEnv(nil); ok {
+			if f.pr > 0 {
+				env.Number = f.pr
+			}
+			return env, "github", true, nil
+		}
+	default:
+		if env, ok := vcs.RefFromEnv(nil); ok {
+			if f.pr > 0 {
+				env.Number = f.pr
+			}
+			return env, "github", true, nil
+		}
+		if env, ok := vcs.GitLabRefFromEnv(nil); ok {
+			if f.pr > 0 {
+				env.Number = f.pr
+			}
+			return env, "gitlab", true, nil
+		}
+		if env, ok := vcs.BitbucketRefFromEnv(nil); ok {
+			if f.pr > 0 {
+				env.Number = f.pr
+			}
+			return env, "bitbucket", true, nil
+		}
+		if env, ok := vcs.AzureDevOpsRefFromEnv(nil); ok {
+			if f.pr > 0 {
+				env.Number = f.pr
+			}
+			return env, "azuredevops", true, nil
+		}
 	}
 
 	// Nothing in the environment; decide whether the user asked for a pull
@@ -678,11 +1147,11 @@ func resolvePullRequest(f *reviewFlags) (vcs.Ref, bool, error) {
 		if f.pr <= 0 {
 			missing = append(missing, "-pr")
 		}
-		return vcs.Ref{}, false, fmt.Errorf(
-			"reviewing a pull request needs %s (or run inside GitHub Actions)", strings.Join(missing, ", "))
+		return vcs.Ref{}, "", false, fmt.Errorf(
+			"reviewing a pull request needs %s (or run inside a supported CI pipeline)", strings.Join(missing, ", "))
 	}
 
-	return vcs.Ref{}, false, nil
+	return vcs.Ref{}, "", false, nil
 }
 
 // firstNonEmpty returns the first non-empty string.
@@ -852,7 +1321,7 @@ func explainConfig(w io.Writer, repo, configPath, forPath string) error {
 	if spec, ok := cfg.Models.ResolveFix(); ok {
 		pf("  %-8s %s/%s\n", "fix", spec.Provider, spec.Model)
 	} else {
-		pl("  fix      (none; \"@open-nitpick fix\" refuses without models.fix)")
+		pl("  fix      (none; \"@nitpick-review fix\" refuses without models.fix)")
 	}
 
 	// Printed whether or not validation is on, because "which model would
@@ -861,9 +1330,18 @@ func explainConfig(w io.Writer, repo, configPath, forPath string) error {
 	pf("\nValidation (a domain expert re-checks each finding before it is published):\n  enabled %t\n  classes %s\n",
 		cfg.Validation.Enabled, describeClasses(cfg.Validation.Classes))
 
-	pf("\nGating:\n  fail_on      %s\n  min_severity %s\n", cfg.Review.FailOn, cfg.Review.MinSeverity)
+	effective := *cfg
+	applyReviewScope(&effective)
+
+	pf("\nGating:\n  fail_on      %s\n  min_severity %s\n", effective.Review.FailOn, effective.Review.MinSeverity)
+	if effective.Practices.Profile != "engineering" {
+		d := effective.Review.Deep
+		pf("\nReview agent loop (nitpick review; deep-review uses [general, security] and 10 turns unless configured):\n"+
+			"  agents           %s\n  max_turns        %d\n  reasoning        %s\n  temperature      %.2g\n  confidence_floor %.2g\n  critique         %t\n  prompts          %s\n",
+			strings.Join(d.Agents, ", "), d.MaxTurns, d.Reasoning, d.Temperature, d.ConfidenceFloor, d.Critique, d.Prompts)
+	}
 	pf("\nBudget:\n  max_files              %d\n  max_files_per_request  %d\n  token_budget_per_req   %d\n  concurrency            %d\n",
-		cfg.Review.MaxFiles, cfg.Review.MaxFilesPerRequest, cfg.Review.TokenBudgetPerRequest, cfg.Review.Concurrency)
+		effective.Review.MaxFiles, effective.Review.MaxFilesPerRequest, effective.Review.TokenBudgetPerRequest, effective.Review.Concurrency)
 
 	pf("\nLinters (%s): %s\n", cfg.Linters.Mode, strings.Join(cfg.Linters.Enabled, ", "))
 	pf("\nPersona: %s\n", prompt.Describe(cfg.Persona))
@@ -884,14 +1362,34 @@ func explainConfig(w io.Writer, repo, configPath, forPath string) error {
 
 	// Printing the exact prompt is what makes prompt tuning possible without
 	// spending tokens to discover what was sent.
-	p, err := prompt.Build(prompt.NameReview, prompt.Options{
-		PersonaText: prompt.Persona(cfg.Persona),
+	opts := prompt.Options{
+		PersonaText: prompt.Persona(effective.Persona),
 		Repository:  "(pull request title and body are inserted here at review time, fenced as untrusted)",
-	})
+	}
+	heading := "review prompt"
+	if effective.Practices.Profile != "engineering" && effective.Review.Deep.Prompts == config.DeepPromptsMira {
+		agent := config.DeepAgentGeneral
+		if len(effective.Review.Deep.Agents) == 1 {
+			agent = effective.Review.Deep.Agents[0]
+		}
+		var base string
+		if agent == config.DeepAgentSecurity {
+			base, err = prompt.DeepMiraSecurity()
+			opts.PersonaText = prompt.VoiceOnly(effective.Persona)
+		} else {
+			base, err = prompt.DeepMiraGeneral()
+		}
+		if err != nil {
+			return err
+		}
+		opts.Override = base
+		heading = fmt.Sprintf("review prompt (%s agent, up to %d turns)", agent, effective.Review.Deep.MaxTurns)
+	}
+	p, err := prompt.Build(prompt.NameReview, opts)
 	if err != nil {
 		return err
 	}
-	pf("\n===== review prompt =====\n\n%s", p.Explain())
+	pf("\n===== %s =====\n\n%s", heading, p.Explain())
 
 	_, err = io.WriteString(w, b.String())
 	return err
@@ -936,6 +1434,9 @@ func runLinters() error {
 
 func truncateTo(s string, n int) string {
 	runes := []rune(s)
+	if n <= 0 {
+		return ""
+	}
 	if len(runes) <= n {
 		return s
 	}
@@ -976,5 +1477,58 @@ func refusePublishing(f *reviewFlags, ref vcs.Ref) error {
 		return nil
 	}
 	return errors.New("improve does not post to a pull request: it prints locally, " +
-		`and "@open-nitpick improve" is how the same pass reaches one`)
+		`and "@nitpick-review improve" is how the same pass reaches one`)
+}
+
+// printRoundLimit lists what still stands when the limit stopped the series.
+func printRoundLimit(report *review.Report) {
+	st := report.Rounds
+	fmt.Fprintf(os.Stderr, "\nReview round limit reached; no model was called.\n%s\n", st)
+	for _, c := range st.Unresolved {
+		sev := c.Severity
+		if sev == "" {
+			sev = "unknown severity"
+		}
+		fmt.Fprintf(os.Stderr, "  unresolved: %s:%d (%s, %s)\n", c.Path, c.Line, sev, c.Class)
+	}
+}
+
+// roundsOverride carries the round flags to the engine. -max-rounds defaults
+// to -1 so that an explicit 0, which lifts the limit, is told apart from the
+// flag being absent.
+func roundsOverride(f *reviewFlags) review.RoundsOverride {
+	var o review.RoundsOverride
+	if f.maxRounds >= 0 {
+		n := f.maxRounds
+		o.MaxRounds = &n
+	}
+	if f.stopAt != "" {
+		o.StopAt = config.Severity(f.stopAt)
+	}
+	return o
+}
+
+// roundLimitNote is the job summary's account of a limited run: the round line
+// and every thread still open, since the summary has no findings table to
+// show them in.
+func roundLimitNote(st *review.RoundState) string {
+	var b strings.Builder
+	b.WriteString("Review round limit reached; no model was called. " + st.String())
+	for _, c := range st.Unresolved {
+		sev := c.Severity
+		if sev == "" {
+			sev = "unknown severity"
+		}
+		fmt.Fprintf(&b, "\n> - %s (%s, %s)", md.Code(fmt.Sprintf("%s:%d", c.Path, c.Line)), sev, c.Class)
+	}
+	return b.String()
+}
+
+// textOut is where the printed review goes: stdout, unless -format json has
+// claimed stdout for the report, when the review is still printed, on stderr.
+func textOut(f *reviewFlags) io.Writer {
+	if f.format == "json" {
+		return os.Stderr
+	}
+	return os.Stdout
 }

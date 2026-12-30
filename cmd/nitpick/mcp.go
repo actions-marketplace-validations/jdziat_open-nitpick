@@ -12,14 +12,17 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/fullreview"
-	"github.com/jdziat/open-nitpick/internal/practices"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/fullreview"
+	"github.com/nitpick-oss/nitpick/internal/practices"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/skillsmcp"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/plugins"
 )
 
 // runMCP serves the review engine to an agent session over the Model
@@ -60,8 +63,12 @@ func runMCP(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	server := newMCPServer(root, newLogger(verbose, "text"))
-	return server.Run(ctx, &mcp.StdioTransport{})
+	server, skills := newMCPServer(root, newLogger(verbose, "text"))
+	var transport mcp.Transport = &mcp.StdioTransport{}
+	if skills != nil {
+		transport = skills.Wrap(transport)
+	}
+	return server.Run(ctx, transport)
 }
 
 // mcpTools holds what every tool needs: the default repository and a log.
@@ -70,40 +77,88 @@ type mcpTools struct {
 	log  *slog.Logger
 }
 
-// newMCPServer builds the server with its tools registered.
-func newMCPServer(root string, log *slog.Logger) *mcp.Server {
+// callsModel annotates a tool that reads the repository and may call the
+// configured model provider. It changes nothing on disk, and its answer varies
+// between calls, so it is neither idempotent nor closed-world.
+func callsModel(title string) *mcp.ToolAnnotations {
+	open := true
+	return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, OpenWorldHint: &open}
+}
+
+// localOnly annotates a tool that reads local files and nothing else, so the
+// same input gives the same answer and nothing leaves the machine.
+func localOnly(title string) *mcp.ToolAnnotations {
+	closed := false
+	return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &closed}
+}
+
+// newMCPServer builds the server with its tools and embedded skills registered,
+// returning the skills catalog so callers can wrap their transport for
+// skills/list and skills/get.
+func newMCPServer(root string, log *slog.Logger) (*mcp.Server, *skillsmcp.Catalog) {
 	t := &mcpTools{root: root, log: log}
-	server := mcp.NewServer(&mcp.Implementation{Name: "open-nitpick", Version: version}, nil)
+	skills, err := skillsmcp.New(plugins.Skills, plugins.SkillsRoot)
+	if err != nil {
+		log.Warn("local MCP skills could not be loaded", "error", err)
+	}
+	opts := &mcp.ServerOptions{
+		Instructions: "Review code in the local repository.\n" +
+			"- Before committing or opening a PR: review.\n" +
+			"- Audit a tree or directory with no diff: full_review (repo_score for a per-thousand-lines scorecard).\n" +
+			"- Maintainability or readability: code_smell. Generated-looking code: ai_slop (no_model is free).\n" +
+			"- Vulnerabilities, secrets, advisories: security_scan.\n" +
+			"- Why a setting behaves as it does: explain_config.\n" +
+			"Model-backed tools cost a model call; pass paths to keep them cheap.",
+	}
+	if skills != nil {
+		opts = skillsmcp.Options(opts)
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "nitpick", Title: "nitpick", Version: version}, opts)
+	if skills != nil {
+		skills.Register(server)
+	}
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "review",
+		Name:        "review",
+		Title:       "Review a change",
+		Annotations: callsModel("Review a change"),
 		Description: "Review a change in a local repository with the configured model: the uncommitted working tree by default, or base..head. " +
-			"Returns the walkthrough, every finding with path, line, severity, class and rationale, the analyzer roster, and whether the configured gate failed. " +
-			"Costs one model review of the change. Nothing is published; the caller decides what to do with the findings.",
+			"Returns the review summary, every finding with path, line, severity, class and rationale, the analyzer roster, and whether the configured gate failed. " +
+			"Runs the default multi-turn review agent with repository lookups and critique. Nothing is published; the caller decides what to do with the findings.",
 	}, t.review)
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "full_review",
+		Name:        "full_review",
+		Title:       "Review a whole repository",
+		Annotations: callsModel("Review a whole repository"),
 		Description: "Review a whole repository, or the paths given, as if every file were new: bugs, security risks, known advisories from the dependency scanner, and AI slop, " +
 			"with a remediation plan ordered most severe first and a coverage notice. The default is the whole tree with the model on every batch, which is the expensive lift; " +
 			"pass paths or a token budget for a first look. Optionally filter the returned findings to given classes.",
 	}, t.fullReview)
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "repo_score",
+		Name:        "repo_score",
+		Title:       "Score a repository",
+		Annotations: callsModel("Score a repository"),
 		Description: "The full review plus a scorecard: slop, bug and security findings per thousand lines, by language, weighted by severity. " +
 			"For comparing a repository with itself over time, or two repositories; a single number is not a judgement.",
 	}, t.repoScore)
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "code_smell",
+		Name:        "code_smell",
+		Title:       "Find code smells",
+		Annotations: callsModel("Find code smells"),
 		Description: "Maintainability, style and slop findings for the paths given (or the whole tree): what would cost the next reader, with the remediation plan. " +
 			"A full review filtered to those classes; pass paths to keep it cheap.",
 	}, t.codeSmell)
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "ai_slop",
+		Name:        "ai_slop",
+		Title:       "Find AI slop",
+		Annotations: callsModel("Find AI slop"),
 		Description: "AI slop for the paths given (or the whole tree), with a score and fixes. Two instruments: the tells, which need no model (em dashes, en dashes as separators, arrows in prose, filler qualifiers, chat prose, comments that restate their line, doc comments longer than what they document), each with its fix; " +
 			"and, unless no_model is set, the model's twelve slop rules through the review engine (a docstring that describes behaviour the code does not have, a swallowed error, a tautological guard, generic names, and so on). " +
 			"Returns tells by rule, the model's findings with suggestions, both per thousand lines, findings outside the slop class the review made (hidden), and recommendations ordered by count. Pass paths to keep the model's pass cheap; no_model is free.",
 	}, t.aiSlop)
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "security_scan",
+		Name:        "security_scan",
+		Title:       "Scan for security issues",
+		Annotations: callsModel("Scan for security issues"),
 		Description: "Security scan of the paths given (or the whole tree). Required deterministic scanners always run (osv-scanner, gitleaks, and catalog-applicable tools such as golangci-lint with gosec, zizmor, checkov, brakeman); " +
 			"an optional model pass is filtered to class security (non-security findings are hidden, not dropped). " +
 			"complete=true means required instruments finished — not that every language had a SAST (Python/JS need Semgrep configured). " +
@@ -112,22 +167,27 @@ func newMCPServer(root string, log *slog.Logger) *mcp.Server {
 	}, t.securityScan)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "explain_config",
-		Description: "The resolved open-nitpick configuration for a repository: config source, models per role, validation, gating, budget, analyzers, persona, and the instructions that apply to a given path.",
+		Title:       "Explain the configuration",
+		Annotations: localOnly("Explain the configuration"),
+		Description: "The resolved nitpick configuration for a repository: config source, models per role, validation, gating, budget, analyzers, persona, and the instructions that apply to a given path.",
 	}, t.explainConfig)
-	return server
+	return server, skills
 }
 
 // Finding is one finding as the tools return it.
 type Finding struct {
-	Path       string `json:"path"`
-	Line       int    `json:"line"`
-	Severity   string `json:"severity" jsonschema:"nit, info, warning, error or critical"`
-	Class      string `json:"class" jsonschema:"security, correctness, concurrency, resource, data-loss, contract, tests, maintainability, style or slop"`
-	Category   string `json:"category,omitempty"`
-	Title      string `json:"title"`
-	Rationale  string `json:"rationale"`
-	Suggestion string `json:"suggestion,omitempty" jsonschema:"replacement code for the anchored lines, when the model gave one"`
-	Source     string `json:"source,omitempty" jsonschema:"the analyzer rule that reported it, when an analyzer did"`
+	Path        string `json:"path"`
+	Line        int    `json:"line"`
+	Severity    string `json:"severity" jsonschema:"nit, info, warning, error or critical"`
+	Class       string `json:"class" jsonschema:"security, correctness, concurrency, resource, data-loss, contract, tests, maintainability, style or slop"`
+	Category    string `json:"category,omitempty"`
+	Title       string `json:"title"`
+	Rationale   string `json:"rationale"`
+	Suggestion  string `json:"suggestion,omitempty" jsonschema:"replacement code for the anchored lines, when the model gave one"`
+	Source      string `json:"source,omitempty" jsonschema:"the analyzer rule that reported it, when an analyzer did"`
+	Unresolved  string `json:"unresolved,omitempty" jsonschema:"why a check could not decide about this finding or did not run"`
+	Unchecked   bool   `json:"unchecked,omitempty" jsonschema:"no expert checked this finding, because its evidence did not fit the expert's prompt"`
+	PartialView string `json:"partial_view,omitempty" jsonschema:"an expert confirmed this finding on part of the evidence, because all of it did not fit the expert's prompt"`
 }
 
 // Analyzer is one line of the analyzer roster.
@@ -153,7 +213,7 @@ type Withheld struct {
 // ReviewOut is what review returns.
 type ReviewOut struct {
 	Practices *practices.Report `json:"practices,omitempty" jsonschema:"engineering check coverage and policy findings when selected"`
-	Summary   string            `json:"summary" jsonschema:"the walkthrough the triage model wrote"`
+	Summary   string            `json:"summary" jsonschema:"the review walkthrough or summary receipt"`
 	Findings  []Finding         `json:"findings"`
 	Counts    map[string]int    `json:"counts" jsonschema:"findings by severity"`
 	Files     int               `json:"files" jsonschema:"files reviewed"`
@@ -227,6 +287,13 @@ func (t *mcpTools) repoFor(repo string) string {
 }
 
 func (t *mcpTools) review(ctx context.Context, req *mcp.CallToolRequest, in ReviewIn) (*mcp.CallToolResult, ReviewOut, error) {
+	for _, input := range []struct{ name, revision string }{{"base", in.Base}, {"head", in.Head}} {
+		if strings.HasPrefix(input.revision, "-") || strings.ContainsFunc(input.revision, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) {
+			return nil, ReviewOut{}, fmt.Errorf("invalid %s revision", input.name)
+		}
+	}
 	if in.TimeoutSeconds < 0 || in.TimeoutSeconds > 86400 {
 		return nil, ReviewOut{}, fmt.Errorf("timeout_seconds must be between 0 and 86400")
 	}
@@ -251,13 +318,25 @@ func (t *mcpTools) review(ctx context.Context, req *mcp.CallToolRequest, in Revi
 	if f.failOn != "" {
 		cfg.Review.FailOn = config.Severity(f.failOn)
 	}
+	applyReviewScope(cfg)
+	f.insights.repoDir = repo
+	f.insights.useServer(cfg, log)
+	if err := f.insights.check(); err != nil {
+		log.Warn("insights unavailable for MCP review", "error", err)
+		f.insights.url = ""
+	}
 	provider := vcs.NewLocal(repo, io.Discard)
 	ref := vcs.Ref{Base: f.base, Head: f.head}
 	engine, err := newEngine(ctx, f, repo, cfg, provider, ref, log)
 	if err != nil {
 		return nil, ReviewOut{}, err
 	}
+	configureReview(engine)
+	startedAt := time.Now()
 	report, err := engine.Review(ctx, ref)
+	if engine.ModelCalls != nil && report != nil {
+		report.ModelCalls = engine.ModelCalls()
+	}
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil, ReviewOut{}, fmt.Errorf("review cancelled by caller: %w", ctx.Err())
 	}
@@ -265,23 +344,26 @@ func (t *mcpTools) review(ctx context.Context, req *mcp.CallToolRequest, in Revi
 		return nil, ReviewOut{}, fmt.Errorf("review exceeded total deadline %s: %w; inspect server logs or increase timeout_seconds", limit, ctx.Err())
 	}
 	if err != nil && (!errors.Is(err, review.ErrPublish) || report == nil) {
+		reportInsights(ctx, &f.insights, cfg, f.insights.repoDir, log, resultError, report, ref, startedAt)
 		return nil, ReviewOut{}, err
 	}
-	out := reviewOut(report, gate(report, f.failOn, cfg))
+	failGate := gate(report, f.failOn, cfg)
+	reportInsights(ctx, &f.insights, cfg, f.insights.repoDir, log, classify(report, failGate, f.allowDegradedTriage), report, ref, startedAt)
+	out := reviewOut(report, failGate)
 	return textResult(reviewText(out)), out, nil
 }
 
-func (t *mcpTools) fullReview(ctx context.Context, _ *mcp.CallToolRequest, in TreeIn) (*mcp.CallToolResult, TreeOut, error) {
-	return t.tree(ctx, in, false)
+func (t *mcpTools) fullReview(ctx context.Context, req *mcp.CallToolRequest, in TreeIn) (*mcp.CallToolResult, TreeOut, error) {
+	return t.tree(ctx, req, in, false, false)
 }
 
-func (t *mcpTools) repoScore(ctx context.Context, _ *mcp.CallToolRequest, in TreeIn) (*mcp.CallToolResult, TreeOut, error) {
-	return t.tree(ctx, in, true)
+func (t *mcpTools) repoScore(ctx context.Context, req *mcp.CallToolRequest, in TreeIn) (*mcp.CallToolResult, TreeOut, error) {
+	return t.tree(ctx, req, in, true, false)
 }
 
-func (t *mcpTools) codeSmell(ctx context.Context, _ *mcp.CallToolRequest, in TreeIn) (*mcp.CallToolResult, TreeOut, error) {
+func (t *mcpTools) codeSmell(ctx context.Context, req *mcp.CallToolRequest, in TreeIn) (*mcp.CallToolResult, TreeOut, error) {
 	in.Classes = []string{string(config.ClassMaintainability), string(config.ClassStyle), string(config.ClassSlop)}
-	return t.tree(ctx, in, false)
+	return t.tree(ctx, req, in, false, true)
 }
 
 // SlopIn selects the tree for ai_slop.
@@ -294,9 +376,11 @@ type SlopIn struct {
 	NoLinters   bool     `json:"no_linters,omitempty"`
 }
 
-func (t *mcpTools) aiSlop(ctx context.Context, _ *mcp.CallToolRequest, in SlopIn) (*mcp.CallToolResult, SlopResult, error) {
+func (t *mcpTools) aiSlop(ctx context.Context, req *mcp.CallToolRequest, in SlopIn) (*mcp.CallToolResult, SlopResult, error) {
+	ctx, log, finish := startMCPReview(ctx, req, t.log, 30*time.Minute, 30*time.Second)
+	defer finish()
 	f := &reviewFlags{repo: t.repoFor(in.Repo), instruction: in.Instruction, noLinters: in.NoLinters}
-	res, err := slopScore(ctx, f, in.Paths, in.Budget, in.NoModel, t.log)
+	res, err := slopScore(ctx, f, in.Paths, in.Budget, in.NoModel, log)
 	if err != nil {
 		return nil, SlopResult{}, err
 	}
@@ -314,18 +398,37 @@ type SecurityIn struct {
 	AllowCleanWithNoGate bool     `json:"allow_clean_with_no_gate,omitempty" jsonschema:"loud waiver required before fail_on none may green a complete run"`
 }
 
-func (t *mcpTools) securityScan(ctx context.Context, _ *mcp.CallToolRequest, in SecurityIn) (*mcp.CallToolResult, SecurityResult, error) {
+func (t *mcpTools) securityScan(ctx context.Context, req *mcp.CallToolRequest, in SecurityIn) (*mcp.CallToolResult, SecurityResult, error) {
+	ctx, log, finish := startMCPReview(ctx, req, t.log, 30*time.Minute, 30*time.Second)
+	defer finish()
 	f := &reviewFlags{repo: t.repoFor(in.Repo), instruction: in.Instruction}
-	res, err := securityScan(ctx, f, in.Paths, in.NoModel, in.FailOn, in.AllowCleanWithNoGate, t.log)
+	res, err := securityScan(ctx, f, in.Paths, in.NoModel, in.FailOn, in.AllowCleanWithNoGate, log)
 	if err != nil {
 		return nil, SecurityResult{}, err
 	}
 	return textResult(strings.TrimSpace(res.Text())), *res, nil
 }
 
-func (t *mcpTools) tree(ctx context.Context, in TreeIn, score bool) (*mcp.CallToolResult, TreeOut, error) {
+func (t *mcpTools) tree(ctx context.Context, req *mcp.CallToolRequest, in TreeIn, score, pedantic bool) (*mcp.CallToolResult, TreeOut, error) {
+	want := map[string]bool{}
+	var normClasses []string
+	if len(in.Classes) > 0 {
+		for _, raw := range in.Classes {
+			cls, ok := config.Class(raw).Normalize()
+			if !ok {
+				return nil, TreeOut{}, fmt.Errorf("unknown finding class %q", raw)
+			}
+			s := string(cls)
+			if !want[s] {
+				want[s] = true
+				normClasses = append(normClasses, s)
+			}
+		}
+	}
+	ctx, log, finish := startMCPReview(ctx, req, t.log, 30*time.Minute, 30*time.Second)
+	defer finish()
 	f := &reviewFlags{repo: t.repoFor(in.Repo), instruction: in.Instruction, noLinters: in.NoLinters}
-	report, tree, err := treeReview(ctx, f, in.Paths, in.Budget, t.log, io.Discard)
+	report, tree, err := treeReviewWithOptions(ctx, f, in.Paths, in.Budget, pedantic, log, io.Discard)
 	if err != nil {
 		return nil, TreeOut{}, err
 	}
@@ -340,17 +443,17 @@ func (t *mcpTools) tree(ctx context.Context, in TreeIn, score bool) (*mcp.CallTo
 		Unbudgeted: tree.Unbudgeted,
 	}
 	out.Covered, out.Unreviewed = fullreview.Reviewed(report, tree)
+	out.Files = len(out.Covered)
 	for _, s := range tree.Skipped {
 		out.Skipped = append(out.Skipped, s.Path+": "+s.Reason)
 	}
-	if score {
-		out.Score = strings.TrimSpace(fullreview.Score(report, tree).String())
-	}
-	if len(in.Classes) > 0 {
-		want := map[string]bool{}
-		for _, c := range in.Classes {
-			want[strings.ToLower(strings.TrimSpace(c))] = true
+	if report.Plan != nil {
+		for _, s := range report.Plan.Skipped {
+			out.Skipped = append(out.Skipped, s.Path+": "+s.Reason)
 		}
+	}
+	scoredReport := report
+	if len(want) > 0 {
 		var kept, hidden []Finding
 		for _, f := range out.Findings {
 			if want[f.Class] {
@@ -373,15 +476,26 @@ func (t *mcpTools) tree(ctx context.Context, in TreeIn, score bool) (*mcp.CallTo
 				filtered.Findings = append(filtered.Findings, f)
 			}
 		}
-		out.Sections = strings.TrimSpace(fullreview.Sections(&filtered))
+		if !want[string(config.ClassSecurity)] {
+			filtered.Discarded = nil
+		}
+		out.Sections = strings.TrimSpace(fullreview.SectionsFor(&filtered, want))
 		out.Plan = strings.TrimSpace(fullreview.RemediationPlan(filtered.Findings))
 		out.Failed = filtered.Failed(failOn)
+		scoredReport = &filtered
 		if report.Practices != nil {
 			out.Summary += "\n\nThe class filter changes displayed findings; the engineering policy gate still evaluates every required practice."
 		}
-		out.Summary = strings.TrimSpace(out.Summary) + fmt.Sprintf("\n\nFiltered to %s: %d of %d finding(s) shown.", strings.Join(in.Classes, ", "), len(kept), total)
+		out.Summary = strings.TrimSpace(out.Summary) + fmt.Sprintf("\n\nFiltered to %s: %d of %d finding(s) shown.", strings.Join(normClasses, ", "), len(kept), total)
 	}
-	text := reviewText(out.ReviewOut) + "\n\n" + out.Sections + "\n\n" + out.Plan + "\n" + strings.TrimSpace(fullreview.CoverageNotice(report, tree))
+	if score {
+		out.Score = strings.TrimSpace(fullreview.Score(scoredReport, tree).String())
+	}
+	text := reviewText(out.ReviewOut) + "\n\n" + out.Sections + "\n\n" + out.Plan
+	if esc := strings.TrimSpace(review.EscalationNotice(report)); esc != "" {
+		text += "\n\n" + esc
+	}
+	text += "\n" + strings.TrimSpace(fullreview.CoverageNotice(report, tree))
 	if len(out.Hidden) > 0 {
 		text += fmt.Sprintf("\n\n%d finding(s) outside the filter, in hidden:", len(out.Hidden))
 		for _, f := range out.Hidden {
@@ -413,6 +527,9 @@ func reviewOut(report *review.Report, failOn config.Severity) ReviewOut {
 		Complete:     report.PipelineComplete(),
 		FailedStages: report.FailedStages(),
 	}
+	if out.Summary == "" && report.Plan != nil {
+		out.Summary = fmt.Sprintf("Reviewed %d file(s): %d finding(s).", report.Plan.Files(), len(report.Findings))
+	}
 	if report.Practices != nil {
 		out.FailOn = "engineering"
 	}
@@ -420,6 +537,7 @@ func reviewOut(report *review.Report, failOn config.Severity) ReviewOut {
 		out.Findings = append(out.Findings, Finding{
 			Path: f.Path, Line: f.Line, Severity: f.Severity, Class: f.Class, Category: f.Category,
 			Title: f.Title, Rationale: f.Rationale, Suggestion: f.Suggestion, Source: analyzerSource(f),
+			Unresolved: f.Unresolved, Unchecked: f.Unchecked(), PartialView: f.PartialView,
 		})
 	}
 	out.Counts = countsOf(out.Findings)
@@ -471,6 +589,12 @@ func reviewText(out ReviewOut) string {
 		b.WriteString(" (" + strings.Join(parts, ", ") + ")")
 	}
 	fmt.Fprintf(&b, "; gate %s %s.\n", out.FailOn, map[bool]string{true: "failed", false: "passed"}[out.Failed])
+	if !out.Complete {
+		fmt.Fprintln(&b, "Review incomplete")
+	}
+	if len(out.FailedStages) > 0 {
+		fmt.Fprintf(&b, "Failed stages: %s\n", strings.Join(out.FailedStages, ", "))
+	}
 	findings := append([]Finding(nil), out.Findings...)
 	sort.SliceStable(findings, func(i, j int) bool {
 		ri, rj := config.Severity(findings[i].Severity).Rank(), config.Severity(findings[j].Severity).Rank()

@@ -1,4 +1,4 @@
-# open-nitpick reviewing its own pull requests.
+# nitpick reviewing its own pull requests.
 name: Review
 
 on:
@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  # The job proves who it is to np.dziat.com with GitHub's OIDC identity token,
+  # authenticating gateway, notary, and insights with zero stored server or LLM
+  # secrets. np.dziat.com accepts this repository's immutable subject only.
+  id-token: write
 
 concurrency:
   # A new push supersedes an in-flight review; reviewing a stale commit wastes
@@ -35,7 +39,8 @@ jobs:
     # reading the two, not by a model.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.actor != 'dependabot[bot]'
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
     env:
       # A step's if cannot read the secrets context; it can read env.
       NITPICK_APP_ID: ${{ secrets.NITPICK_APP_ID }}
@@ -45,6 +50,7 @@ jobs:
         with:
           # The reviewer diffs against the base branch, so it needs history.
           fetch-depth: 0
+          persist-credentials: false
 
       # Reviews post under the GitHub App's own name and avatar, with its
       # own permissions, when the App is configured: NITPICK_APP_ID and
@@ -54,10 +60,12 @@ jobs:
       - name: Token for the review app
         id: app
         if: env.NITPICK_APP_ID != ''
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ env.NITPICK_APP_ID }}
           private-key: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: write
 
       # Without these the review's deterministic half is absent: the reviewer
       # reports "golangci-lint is not on PATH" and posts model findings alone,
@@ -65,25 +73,52 @@ jobs:
       # found nothing. The toolchain comes from go.mod and the analyzer from
       # tools/go.mod, the pair ci.yml uses, because a golangci-lint built with
       # an older Go refuses a go.mod that targets a newer one.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Install golangci-lint
         working-directory: tools
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 
+      - name: Cache built-in LSP index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/nitpick-lsp-cache
+          key: nitpick-lsp-v1-${{ runner.os }}-${{ github.repository }}-${{ github.sha }}
+          restore-keys: |
+            nitpick-lsp-v1-${{ runner.os }}-${{ github.repository }}-
+
       # Build this checkout so the review exercises the policy implementation in CI.
+      # Only the scoped installation token reaches PR code; NITPICK_APP_ID is
+      # cleared so the process never asks for or receives the App private key.
       - name: Review with the current source
         env:
+          NITPICK_LSP_CACHE_DIR: ${{ runner.temp }}/nitpick-lsp-cache
           GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
-          NITPICK_APP_INSTALLATION_ID: ${{ steps.app.outputs.installation-id }}
-          NITPICK_APP_PRIVATE_KEY: ${{ secrets.NITPICK_APP_PRIVATE_KEY }}
+          NITPICK_APP_ID: ""
           NITPICK_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
           # Runner-owned models apply after policy resolution, so a pull
-          # request cannot select the service that reviews it.
-          NITPICK_REVIEW_PROVIDER: openrouter
-          NITPICK_REVIEW_MODEL: z-ai/glm-5.3-flash
+          # request cannot select the service that reviews it. Model calls go
+          # through np.dziat.com's gateway via GitHub Actions OIDC (no API key
+          # or insights secret needed).
+          NITPICK_REVIEW_PROVIDER: nitpick
+          NITPICK_REVIEW_MODEL: z-ai/glm-flash-latest
           NITPICK_TRIAGE_MODEL: qwen/qwen3.8-27b
-          OPENROUTER_API_KEY: >-
-            ${{ secrets.OPENROUTER_API_KEY || secrets.LLM_API_KEY }}
-        run: go run ./cmd/nitpick review -skip-draft -fail-on none
+          # Trace export to Langfuse. The exporter is switched on by the secret
+          # being present, because a pull request from a fork gets no secrets
+          # and an exporter with no keys stops the review at startup.
+          NITPICK_OBSERVABILITY_EXPORTER: >-
+            ${{ secrets.LANGFUSE_SECRET_KEY && 'langfuse' || '' }}
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+        run: |
+          args=(-skip-draft -fail-on none -merge-risk)
+          # Authenticate gateway, notary, and insights via GitHub Actions OIDC.
+          # A pull request from a fork is excluded at the job level above, so
+          # ACTIONS_ID_TOKEN_REQUEST_URL is present on every eligible run here.
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            args+=(-gateway https://np.dziat.com -gateway-oidc-audience np.dziat.com)
+            args+=(-notary https://np.dziat.com -notary-oidc-audience np.dziat.com)
+            args+=(-insights https://np.dziat.com -insights-oidc-audience np.dziat.com)
+          fi
+          go run ./cmd/nitpick review "${args[@]}"

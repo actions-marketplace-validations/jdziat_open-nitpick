@@ -14,8 +14,8 @@ import (
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // Related context: the definitions a changed file imports from elsewhere in
@@ -86,9 +86,10 @@ const maxRelatedPerFile = 12
 // relatedCollector resolves imports and extracts definitions for one plan,
 // caching every read so two files importing the same helper read it once.
 type relatedCollector struct {
-	ctx   context.Context
-	fetch ContentFetcher
-	list  DirLister
+	methodHeaders map[string]map[string][]string
+	ctx           context.Context
+	fetch         ContentFetcher
+	list          DirLister
 
 	// changed is every path in the diff. Those are under review already and
 	// are never attached as context: the model has them, and a definition

@@ -16,9 +16,9 @@ import (
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // ContentFetcher reads a file's full contents at the reviewed revision. It may
@@ -175,6 +175,18 @@ type Skip struct {
 	Reason string
 }
 
+// Ordinary reports whether the planner was right to leave the file out: it was ignored, generated,
+// binary, deleted, or had no change a comment could anchor to. Any other reason (a limit, a file
+// that could not be read) leaves a reviewable change unread. Review coverage, the exit code and the
+// log read this one answer, so they cannot disagree about what counts as unread.
+func (s Skip) Ordinary() bool {
+	switch s.Reason {
+	case ReasonIgnored, ReasonGenerated, ReasonBinary, ReasonDeleted, ReasonNoChanges:
+		return true
+	}
+	return false
+}
+
 // Files counts reviewed files; design context and repeated paths count once.
 func (p *Plan) Files() int {
 	n := 0
@@ -292,6 +304,8 @@ func AssembleReserving(ctx context.Context, cfg *config.Config, files diff.Files
 	// nothing reviewed has reached: six files at max_files=3 with the first
 	// three generated review nothing and report success.
 	entries := make([]Entry, 0, len(files))
+	fullFetch, stopPrefetch := prefetchFullFiles(ctx, cfg, files, fetch, func() int { return len(entries) })
+	defer stopPrefetch()
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -314,7 +328,7 @@ func AssembleReserving(ctx context.Context, cfg *config.Config, files diff.Files
 		}
 
 		if cfg.Review.IncludeFullFiles && fetch != nil {
-			content, skip := fetchContent(ctx, fetch, f)
+			content, skip := fetchContent(ctx, fullFetch, f)
 			switch {
 			case skip != "":
 				// Not fatal: review the diff without the full file. Recorded as degraded,

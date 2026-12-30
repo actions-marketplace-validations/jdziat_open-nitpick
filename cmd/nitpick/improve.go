@@ -7,14 +7,15 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/converse"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/converse"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/md"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
-// The wider pass, on `@open-nitpick improve`.
+// The wider pass, on `@nitpick-review improve`.
 //
 // config.GenerationLevel is normal because four eval runs found that asking
 // one pass for defects and style together produced more findings, lower
@@ -56,9 +57,16 @@ func runImprove(ctx context.Context, gh *vcs.GitHub, repo string, cfg *config.Co
 	// change clean at pedantic scope, a verdict this command has never given.
 	icfg.Review.Approve.Enabled = false
 
-	roles, err := llm.BuildRoles(&icfg)
+	tracer, err := tracerFor(icfg.Observability, log)
 	if err != nil {
 		return err
+	}
+	roles, err := llm.BuildRolesContext(ctx, &icfg)
+	if err != nil {
+		return err
+	}
+	if tracer != nil {
+		roles.UseTracer(tracer)
 	}
 
 	// The wrapper implements Provider and nothing else, which is three
@@ -105,13 +113,25 @@ func runImprove(ctx context.Context, gh *vcs.GitHub, repo string, cfg *config.Co
 	// replaces Config wholesale with whatever the resolver returned. Scoping
 	// only the roles would leave a substituted policy reviewing at the ordinary
 	// scope, which is a pass that says it was pedantic and was not.
+	buildRoles := func(policy *config.Config) (*llm.Roles, error) {
+		built, err := llm.BuildRolesContext(ctx, policy)
+		if err == nil && tracer != nil {
+			built.UseTracer(tracer)
+		}
+		return built, err
+	}
 	engine := review.NewEngine(&icfg, held,
 		improveScoped{&config.BasePolicy{RepoRoot: repo, Loaded: &icfg, Provider: gh}},
-		llm.BuildRoles, log)
+		buildRoles, log)
+	engine.Tracer = tracer
 	engine.Roles = roles
 	engine.Knowledge = k
 	engine.Standards = std
 	engine.StandardsStatus = stdStatus
+	// A person asked for this pass by name, and it suggests improvements
+	// rather than reviewing again, so the round limit does not apply to it.
+	noLimit := 0
+	engine.Rounds = review.RoundsOverride{MaxRounds: &noLimit}
 	// Linters stays nil. The analyzers are deterministic and the ordinary
 	// review already ran them; a second run would spend time to publish what is
 	// already on the pull request.
@@ -181,7 +201,7 @@ func improveComment(findings []review.Finding, ev *converse.Event, generated int
 
 	scope := "this change"
 	if ev.Inline && ev.Path != "" {
-		scope = "`" + ev.Path + "`"
+		scope = md.Code(ev.Path)
 	}
 
 	fmt.Fprintf(&b, "@%s here is the wider pass over %s: naming, documentation, structure, idiom and slop, ", ev.Author, scope)
@@ -208,7 +228,7 @@ func improveComment(findings []review.Finding, ev *converse.Event, generated int
 		listed = listed[:improveMaxListed]
 	}
 	for _, f := range listed {
-		fmt.Fprintf(&b, "- `%s:%d` **%s** (%s, %s)\n", f.Path, f.Line, f.Title, f.Severity, f.Class)
+		fmt.Fprintf(&b, "- %s **%s** (%s, %s)\n", md.Code(fmt.Sprintf("%s:%d", f.Path, f.Line)), md.Literal(f.Title), f.Severity, f.Class)
 	}
 	if omitted := len(findings) - len(listed); omitted > 0 {
 		fmt.Fprintf(&b, "\n%d more not listed.\n", omitted)
@@ -269,7 +289,9 @@ func applyImproveScope(cfg *config.Config) {
 // only by commenting on a pull request could not be scored against the corpus
 // that argues for it existing separately.
 func runImproveCLI(ctx context.Context, args []string) error {
-	return reviewWithScope(ctx, "improve", args, applyImproveScope, nil)
+	return reviewWithScope(ctx, "improve", args, applyImproveScope, func(engine *review.Engine) {
+		engine.Policy = improveScoped{inner: engine.Policy}
+	})
 }
 
 // improveScoped applies the improve scope to whatever policy is resolved.

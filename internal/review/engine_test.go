@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -12,11 +13,11 @@ import (
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // scriptedLLM answers each call with the next scripted response, matched by a
@@ -72,6 +73,12 @@ func (s *scriptedLLM) GenerateContent(_ context.Context, msgs []llms.Message, _ 
 		return nil, s.err
 	}
 
+	// The triage prompt carries the claim marker as well as its own opening, so
+	// a prompt can match two keys. Map order would pick one at random; the
+	// triage key is the more specific.
+	if response, ok := s.byPrompt["triaging findings"]; ok && strings.Contains(text, "triaging findings") {
+		return &llms.Response{Content: response}, nil
+	}
 	for needle, response := range s.byPrompt {
 		if strings.Contains(text, needle) {
 			return &llms.Response{Content: response}, nil
@@ -392,11 +399,11 @@ func TestNearMissFindingsAreSnapped(t *testing.T) {
 	// Models routinely anchor a line or two off; discarding those loses real
 	// issues, so they are snapped onto the nearest changed line.
 	reviewOut := mustJSON(t, Result{Findings: []Finding{
-		{Path: "app.go", Line: 7, Severity: "warning", Title: "Close may panic"},
+		{Path: "app.go", Line: 9, Severity: "warning", Title: "Close may panic"},
 	}})
 
 	model := &scriptedLLM{byPrompt: map[string]string{
-		"triaging findings":            mustJSON(t, TriageResult{Summary: "s", Verdicts: verdictsFor([]Finding{{Path: "app.go", Line: 6, Severity: "warning", Title: "Close may panic"}})}),
+		"triaging findings":            mustJSON(t, TriageResult{Summary: "s", Verdicts: verdictsFor([]Finding{{Path: "app.go", Line: 9, Severity: "warning", Title: "Close may panic"}})}),
 		"Review the following changes": reviewOut,
 	}}
 	engine := newEngine(t, model, &stubProvider{diff: engineDiff}, nil)
@@ -407,6 +414,11 @@ func TestNearMissFindingsAreSnapped(t *testing.T) {
 	}
 	if len(report.Findings) != 1 {
 		t.Fatalf("findings = %d, want the near miss to be recovered", len(report.Findings))
+	}
+	// Line 9 is past the last diff line; the nearest changed line is 7. Asserting
+	// the line is what proves snapping ran rather than the anchor passing as is.
+	if got := report.Findings[0].Line; got != 7 {
+		t.Errorf("snapped line = %d, want 7", got)
 	}
 }
 
@@ -483,11 +495,15 @@ func TestTriageFailureStillPublishesFindings(t *testing.T) {
 		"Review the following changes": reviewOut,
 		"triaging findings":            "this is not json and never will be",
 	}}
-	engine := newEngine(t, model, &stubProvider{diff: engineDiff}, nil)
+	provider := &stubProvider{diff: engineDiff}
+	engine := newEngine(t, model, provider, nil)
 
 	report, err := engine.Review(context.Background(), vcs.Ref{})
 	if err != nil {
 		t.Fatalf("Review should survive a triage failure: %v", err)
+	}
+	if provider.published == nil || len(provider.published.Comments) != 1 {
+		t.Fatalf("triage failure lost the published finding: %+v", provider.published)
 	}
 	if len(report.Findings) != 1 {
 		t.Errorf("findings = %+v, want the review findings to survive", report.Findings)
@@ -543,6 +559,90 @@ func TestAllBatchesFailingIsAnError(t *testing.T) {
 	}
 }
 
+// A spend cap that refuses every batch is the run's error, in the server's words. The count of failed
+// batches and a pointer to the log would send a person looking for what the server already said.
+func TestAllBatchesRefusedForASpendCapReportTheRefusalAndNotAFailureCount(t *testing.T) {
+	const words = "your day budget is $10.00, $9.99 is spent or reserved and $0.01 is left; this request may cost up to $1.00. It resets at 2026-12-10 00:00 UTC. Ask an administrator for more with `nitpick gateway request`"
+	model := &scriptedLLM{err: &llms.APIError{StatusCode: 402, Type: "insufficient_quota", Code: "budget_exceeded", Message: words}}
+	engine := newEngine(t, model, &stubProvider{diff: engineDiff}, nil)
+
+	_, err := engine.Review(context.Background(), vcs.Ref{})
+	refusal, ok := llm.AsBudgetRefusal(err)
+	if !ok {
+		t.Fatalf("err = %v, want the budget refusal itself", err)
+	}
+	if refusal.Message != words {
+		t.Errorf("message = %q, want the server's words", refusal.Message)
+	}
+	if strings.Contains(err.Error(), "see log for details") {
+		t.Errorf("the error sends the reader to the log: %v", err)
+	}
+	if !strings.Contains(err.Error(), "nitpick gateway request") || !strings.Contains(err.Error(), "resets at") {
+		t.Errorf("the error lacks the way forward: %v", err)
+	}
+}
+
+// Only a refusal for a cap is told apart. A provider that fails for another reason keeps the plain
+// error, so a bad key is not mistaken for a spent budget.
+func TestAllBatchesFailingForAnotherReasonStillSayTheyFailed(t *testing.T) {
+	for name, apiErr := range map[string]*llms.APIError{
+		"a rate limit":   {StatusCode: 429, Type: "rate_limit_error", Code: "rate_limit_exceeded", Message: "slow down"},
+		"a provider 402": {StatusCode: 402, Type: "insufficient_quota", Code: "insufficient_quota", Message: "the provider's own quota"},
+		"a bad token":    {StatusCode: 401, Type: "authentication_error", Code: "invalid_token", Message: "no"},
+	} {
+		model := &scriptedLLM{err: apiErr}
+		engine := newEngine(t, model, &stubProvider{diff: engineDiff}, nil)
+		_, err := engine.Review(context.Background(), vcs.Ref{})
+		if err == nil || !strings.Contains(err.Error(), "batches failed") {
+			t.Errorf("%s: err = %v, want the plain failure", name, err)
+		}
+		if _, ok := llm.AsBudgetRefusal(err); ok {
+			t.Errorf("%s was taken for a spend cap", name)
+		}
+	}
+}
+
+func TestAllBatchesRefusedForProviderBudgetSurfaceClearOutOfBudgetError(t *testing.T) {
+	const words = "the gateway's upstream provider is out of credits or budget; an administrator needs to top up the provider account"
+	model := &scriptedLLM{err: &llms.APIError{StatusCode: 402, Type: "insufficient_quota", Code: "provider_budget_exceeded", Message: words}}
+	engine := newEngine(t, model, &stubProvider{diff: engineDiff}, nil)
+
+	_, err := engine.Review(context.Background(), vcs.Ref{})
+	if err == nil {
+		t.Fatal("want an error when every batch is refused for provider budget")
+	}
+	if _, ok := llm.AsBudgetRefusal(err); ok {
+		t.Errorf("provider budget error was mistaken for a personal spend cap: %v", err)
+	}
+	q, ok := llm.AsProviderBudgetError(err)
+	if !ok || !q.Upstream {
+		t.Fatalf("AsProviderBudgetError = %+v %v, want upstream ProviderBudgetError", q, ok)
+	}
+	if !strings.Contains(err.Error(), "out of budget") || !strings.Contains(err.Error(), "nitpick doctor -probe") {
+		t.Errorf("error lacks clear budget message and doctor hint: %v", err)
+	}
+}
+
+func TestDeepReviewStopsOnBudgetFailureWithoutDiffOnlyFallback(t *testing.T) {
+	model := &scriptedLLM{err: &llms.APIError{StatusCode: 402, Type: "insufficient_quota", Code: "provider_budget_exceeded", Message: "out of credits"}}
+	engine := newEngine(t, model, &stubProvider{diff: engineDiff}, nil)
+	engine.Deep = true
+	engine.RepoRoot = t.TempDir()
+
+	_, err := engine.Review(context.Background(), vcs.Ref{})
+	if err == nil {
+		t.Fatal("want error when deep-review agents are refused for budget")
+	}
+	if _, ok := llm.AsProviderBudgetError(err); !ok {
+		t.Fatalf("err = %v, want ProviderBudgetError", err)
+	}
+	// Two default deep agents (general + security) each make one call; a third
+	// call would mean deepReviewBatch fell back to diff-only review.
+	if model.calls > 2 {
+		t.Errorf("model called %d times, want at most 2 (no diff-only fallback on 402)", model.calls)
+	}
+}
+
 func TestEmptyDiffPublishesNothing(t *testing.T) {
 	model := &scriptedLLM{fallback: "{}"}
 	provider := &stubProvider{diff: ""}
@@ -593,7 +693,7 @@ Binary files a/huge.bin and b/huge.bin differ
 }
 
 func TestDegradedFilesAreNotReportedAsUnreviewed(t *testing.T) {
-	// Found by running open-nitpick on its own history. A file whose content
+	// Found by running nitpick on its own history. A file whose content
 	// fetch fails is reviewed from the diff alone, but was recorded in
 	// Plan.Skipped, which the summary prints under "Files not reviewed". Claiming
 	// a reviewed file was not reviewed is the same class of error as hiding a
@@ -692,7 +792,7 @@ func TestEngineValidatesWiring(t *testing.T) {
 	cases := map[string]*Engine{
 		"no config":   {Roles: &llm.Roles{}, Provider: &stubProvider{}},
 		"no models":   {Config: config.Defaults(), Provider: &stubProvider{}},
-		"no provider": {Config: config.Defaults(), Roles: &llm.Roles{}},
+		"no provider": {Config: config.Defaults(), Roles: &llm.Roles{Review: &llm.Client{}, Triage: &llm.Client{}}},
 	}
 
 	for name, e := range cases {
@@ -744,8 +844,11 @@ func TestPublishedProseIsScrubbed(t *testing.T) {
 		t.Fatalf("findings = %+v", report.Findings)
 	}
 	f := report.Findings[0]
-	if strings.Contains(f.Title+f.Rationale+report.Summary, "—") && !strings.Contains(f.Rationale, "`a — b`") {
-		t.Errorf("an em dash survived outside code: %+v", f)
+	// Remove the code spans first, so a dash the model put inside one is not
+	// mistaken for a survivor and a dash outside one cannot hide behind it.
+	prose := regexp.MustCompile("`[^`]*`").ReplaceAllString(f.Title+" "+f.Rationale+" "+report.Summary, "")
+	if strings.Contains(prose, "—") {
+		t.Errorf("an em dash survived outside code: %q", prose)
 	}
 	if f.Title != "Deferred close panics, resp is nil" {
 		t.Errorf("title = %q", f.Title)

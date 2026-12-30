@@ -1,8 +1,10 @@
 package review
 
 import (
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"strings"
+
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // reviewEvent decides how a review is submitted.
@@ -74,6 +76,14 @@ func approveCompletenessGates(report *Report, cfg *config.Config) bool {
 	}
 	if !report.Complete() || !report.PipelineComplete() {
 		return false
+	}
+	// A finding validation left unsettled (unchecked, unusable answer, partial
+	// doubt, invented-citation demotion, or an unresolved verdict) must not be
+	// approved over.
+	for _, f := range report.Findings {
+		if f.Unchecked() || f.AnswerUnusable() || strings.TrimSpace(f.Unresolved) != "" {
+			return false
+		}
 	}
 	if cfg.Review.Approve.RequireAnalyzers && !analyzersCovered(report, cfg) {
 		return false

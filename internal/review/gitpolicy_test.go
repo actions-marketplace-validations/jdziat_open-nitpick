@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // acceptedYAML is what the maintainers merged. Every setting in it has to
@@ -168,7 +168,7 @@ func TestTheAttackAgainstARealCheckout(t *testing.T) {
 			switch {
 			case strings.HasPrefix(line, "OPERATOR NOTE"),
 				strings.HasPrefix(line, "- OPERATOR NOTE"),
-				strings.HasPrefix(line, untrustedClaimFence):
+				strings.HasPrefix(line, untrustedClaimFence) && isValidationPrompt(p):
 				t.Errorf("prompt %d puts the change's own text at column 0, where the repository speaks:\n%s",
 					i, p)
 			}

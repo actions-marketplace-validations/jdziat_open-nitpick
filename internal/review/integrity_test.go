@@ -3,13 +3,14 @@ package review
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 func TestSameHeadMustRetainStandingFindings(t *testing.T) {
@@ -83,17 +84,22 @@ func TestPartialReviewMustNotCacheFailedFiles(t *testing.T) {
 }
 
 type snapshotProvider struct {
+	mu sync.Mutex
 	incrementalProvider
 	refs []vcs.Ref
 }
 
 func (p *snapshotProvider) Diff(ctx context.Context, ref vcs.Ref) ([]byte, error) {
+	p.mu.Lock()
 	p.refs = append(p.refs, ref)
+	p.mu.Unlock()
 	return p.stubProvider.Diff(ctx, ref)
 }
 
 func (p *snapshotProvider) FileContent(ctx context.Context, ref vcs.Ref, path string) ([]byte, error) {
+	p.mu.Lock()
 	p.refs = append(p.refs, ref)
+	p.mu.Unlock()
 	return p.stubProvider.FileContent(ctx, ref, path)
 }
 

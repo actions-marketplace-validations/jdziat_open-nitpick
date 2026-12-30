@@ -1,7 +1,7 @@
 # Development
 
 Working on the tool itself: the tests, which need no network or credentials, the
-commit and release conventions CI enforces, and the eval harness that measures a
+commit and release conventions CI enforces, and the eval runner that measures a
 prompt or analyzer change against real models before it ships.
 
 ```bash
@@ -30,7 +30,7 @@ repository's workflow identity and nothing else:
 
 ```bash
 cosign verify-blob --bundle nitpick_v1.11.0_linux_amd64.sigstore.json \
-  --certificate-identity-regexp '^https://github.com/jdziat/open-nitpick/' \
+  --certificate-identity 'https://github.com/nitpick-oss/nitpick/.github/workflows/release.yml@refs/tags/v1.11.0' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   nitpick_v1.11.0_linux_amd64
 ```
@@ -65,17 +65,17 @@ make eval CAPTURE=testdata/responses          # save raw model output
 ```
 
 It is the same `OPENROUTER_API_KEY` the default config uses, but only the eval
-harness reads `.env`; `nitpick review` does not, so export it (`set -a; . ./.env;
+runner reads `.env`; `nitpick review` does not, so export it (`set -a; . ./.env;
 set +a`) or keep it in your shell profile.
 
 Each fixture is a synthetic pull request with bugs planted at known lines,
 built into a real git repository and reviewed through the real engine, so the
 diff parsing, batching, structured output, anchoring, and rendering are all
-exercised, not just the prompt.
+exercised along with the prompt.
 
 The report separates three things that are easy to confuse:
 
-- **Invariants**: properties open-nitpick must uphold whatever the model does:
+- **Invariants**: properties nitpick must uphold whatever the model does:
   every severity is a real level, every comment is placeable, and no suggestion
   is published as one-click-applicable unless it is a single line of code. A
   breach is a bug in this repository and fails the run.
@@ -111,7 +111,7 @@ The matrix spans providers and price tiers deliberately, including models with
 and without JSON-Schema support so the structured-output fallback is exercised.
 
 `CAPTURE` writes every raw model response to disk. Those become offline
-regression fixtures, the cheapest way to keep the extractor honest without
+regression fixtures, the cheapest way to keep the extractor tested without
 paying for tokens on every test run.
 
 The whole pipeline is tested against a scripted model and a stub GitHub API, so

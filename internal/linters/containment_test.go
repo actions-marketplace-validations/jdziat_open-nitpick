@@ -28,8 +28,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // requireTool skips when an analyzer is not installed.
@@ -773,6 +773,53 @@ func TestRuffIgnoresAnOutputRedirectInTheEnvironment(t *testing.T) {
 	}
 }
 
+func TestRuffIsolatedPinsCorrectnessRulesAndSkipsStyleNoise(t *testing.T) {
+	requireTool(t, "ruff")
+
+	repo := t.TempDir()
+	writeFile(t, repo, "a.py", "import os\nimport datetime\n\n"+
+		"def f(items):\n"+
+		"    try:\n"+
+		"        for _k, v in items.items():\n"+
+		"            _ = (os.sep, datetime.timezone.utc, v, undefined_name)\n"+
+		"    except Exception:\n"+
+		"        pass\n")
+
+	found, err := (&ruff{}).Run(context.Background(), repo, []string{"a.py"})
+	if err != nil {
+		t.Fatalf("ruff: %v", err)
+	}
+	if !hasRule(found, "F821") {
+		t.Fatalf("pinned isolated ruff missed F821: %+v", found)
+	}
+	for _, noise := range []string{"I001", "UP017", "BLE001", "PERF102"} {
+		if hasRule(found, noise) {
+			t.Errorf("pinned isolated ruff reported style rule %s: %+v", noise, found)
+		}
+	}
+}
+
+func TestYamllintShippedConfigFlagsDuplicateKeysWithoutLineLengthNoise(t *testing.T) {
+	requireTool(t, "yamllint")
+
+	repo := t.TempDir()
+	longLine := "greeting: " + strings.Repeat("a", 120) + "\n"
+	writeFile(t, repo, "locale.yml", longLine+"dup: 1\ndup: 2\n")
+
+	spec := specByName(t, "yamllint")
+	runner := &catalogTool{spec: &spec}
+	found, err := runner.Run(context.Background(), repo, []string{"locale.yml"})
+	if err != nil {
+		t.Fatalf("yamllint: %v", err)
+	}
+	if !hasRule(found, "key-duplicates") {
+		t.Fatalf("shipped yamllint config missed duplicate key: %+v", found)
+	}
+	if hasRule(found, "line-length") {
+		t.Errorf("shipped yamllint config reported line-length noise: %+v", found)
+	}
+}
+
 // TestESLintDoesNotRunWithoutAnOperatorConfig is the containment for the arm
 // that cannot be isolated.
 //
@@ -1111,7 +1158,7 @@ func TestStatusesRecordHowEachAnalyzerWasConfigured(t *testing.T) {
 		t.Errorf("golangci-lint state = %q, want it to say the repository's own .golangci.yml "+
 			"did not apply", got.State)
 	}
-	if !strings.Contains(got.State, "open-nitpick") {
+	if !strings.Contains(got.State, "nitpick") {
 		t.Errorf("golangci-lint state = %q, want it to name whose defaults decided what was "+
 			"reported; under golangci-lint's own, a generated-file header in the diff silences "+
 			"the file and the report is empty for a reason nothing here would state", got.State)
@@ -1156,7 +1203,7 @@ func TestTheRecordedReasonIsTheRunnersOwn(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	got := set.Statuses()
+	got := golangciStatuses(t, set.Statuses())
 	if len(got) != 1 {
 		t.Fatalf("statuses = %+v, want one", got)
 	}

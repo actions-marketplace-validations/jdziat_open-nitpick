@@ -20,10 +20,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/gomod"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/gomod"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // Analyzer configuration is policy, and policy comes from outside the change.
@@ -97,7 +97,7 @@ import (
 //
 // None of that needs a config file, and only the first has a config-file switch
 // (`linters.exclusions.generated: disable`, with no command-line equivalent in
-// 2.8.0). So open-nitpick ships its own config, materialized outside the tree
+// 2.8.0). So nitpick ships its own config, materialized outside the tree
 // under review, and passes the rest as flags that bind an operator's config
 // too. See golangciLint.Run and golangci.yml.
 //
@@ -224,7 +224,7 @@ func resolveConfig(path, repoRoot string) (string, error) {
 	return abs, nil
 }
 
-// golangciDefaults is the golangci-lint configuration open-nitpick owns.
+// golangciDefaults is the golangci-lint configuration nitpick owns.
 //
 //go:embed golangci.yml
 var golangciDefaults []byte
@@ -281,22 +281,22 @@ func writeGolangciSecurityDefaults(repoRoot string) (string, func(), error) {
 // that is precisely why the check is here rather than assumed: the answer is a
 // refusal with a reason, not a config written into the tree.
 func writeGolangciConfig(repoRoot string, body []byte) (string, func(), error) {
-	dir, err := os.MkdirTemp("", "open-nitpick-golangci-")
+	dir, err := os.MkdirTemp("", "nitpick-golangci-")
 	if err != nil {
-		return "", nil, fmt.Errorf("create a directory for open-nitpick's analyzer config: %w", err)
+		return "", nil, fmt.Errorf("create a directory for nitpick's analyzer config: %w", err)
 	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
 
 	file := filepath.Join(dir, "golangci.yml")
 	if err := os.WriteFile(file, body, 0o600); err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("write open-nitpick's analyzer config: %w", err)
+		return "", nil, fmt.Errorf("write nitpick's analyzer config: %w", err)
 	}
 
 	resolved, err := resolveConfig(file, repoRoot)
 	if err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("open-nitpick's own analyzer config is not usable here: %w", err)
+		return "", nil, fmt.Errorf("nitpick's own analyzer config is not usable here: %w", err)
 	}
 
 	return resolved, cleanup, nil
@@ -371,15 +371,15 @@ func (g *golangciLint) Detect(_ context.Context, repoRoot string, files []string
 // isolated from the tree with no config of ours runs under golangci-lint's
 // stock defaults, which is how a `// Code generated` line in the diff switches
 // the analyzer off for that file. A reader has to tell "nothing configured
-// this" from "open-nitpick configured this".
+// this" from "nitpick configured this".
 //
 // When ForceGosec is set the string always contains "gosec:enabled" so the
 // security roster can prove the overlay was requested, whether the config came
 // from the security embed or an operator path.
 func (g *golangciLint) State() string {
-	isolated := "isolated: open-nitpick's own analyzer config"
+	isolated := "isolated: nitpick's own analyzer config"
 	if g.ForceGosec && g.cfg.Ref == "" && g.cfg.Err == nil {
-		isolated = "isolated: open-nitpick's security analyzer config"
+		isolated = "isolated: nitpick's security analyzer config"
 	}
 	state := g.cfg.state(isolated)
 	if g.ForceGosec {
@@ -472,7 +472,7 @@ func (g *golangciLint) Run(ctx context.Context, repoRoot string, files []string)
 	// in general: go.work and a build constraint break the load too and both
 	// print a populated report with a non-zero exit. findings below is what
 	// catches those.
-	env := analyzerEnv(map[string]string{"GOTOOLCHAIN": "local"})
+	env := &analyzerEnvOptions{set: map[string]string{"GOTOOLCHAIN": "local"}}
 
 	var all []Finding
 	for _, t := range targets {
@@ -730,7 +730,7 @@ func goEnvironment(ctx context.Context, repoRoot string) goBuildContext {
 	}
 
 	out, _, err := runCommand(ctx, repoRoot, repoRoot, "go",
-		analyzerEnv(map[string]string{"GOTOOLCHAIN": "local"}), "env", "CGO_ENABLED", "GOVERSION")
+		&analyzerEnvOptions{set: map[string]string{"GOTOOLCHAIN": "local"}}, "env", "CGO_ENABLED", "GOVERSION")
 	if err != nil {
 		return fallback
 	}
@@ -953,7 +953,7 @@ func (g *golangciLint) Uncovered(ctx context.Context, repoRoot string, files []s
 	for _, module := range modules {
 		mod := path.Join(module, "go.mod")
 
-		declared, line, ok := gomod.LanguageVersion(filepath.Join(repoRoot, filepath.FromSlash(mod)))
+		declared, line, ok := gomod.LanguageVersionInRoot(repoRoot, mod)
 		if !ok || !gomod.BelowAnalyzed(declared, goEnv.Language) {
 			continue
 		}
@@ -1215,7 +1215,10 @@ func repoPath(repoRoot, module, reported string) string {
 }
 
 // ruff runs the Python linter.
-type ruff struct{ cfg analyzerConfig }
+type ruff struct {
+	cfg        analyzerConfig
+	checkpoint bool
+}
 
 func (r *ruff) Name() string { return "ruff" }
 
@@ -1265,8 +1268,15 @@ func (r *ruff) Run(ctx context.Context, repoRoot string, files []string) ([]Find
 	// --isolated and --config are mutually exclusive: ruff 0.16.1 exits 2 with
 	// "cannot be used with `--isolated`".
 	args := []string{"check"}
+	if r.checkpoint {
+		args = append(args, "--no-cache")
+	}
 	if r.cfg.Ref == "" {
-		args = append(args, "--isolated")
+		// Pin the isolated ruleset to Pyflakes and fatal syntax/statement errors
+		// so ruff upgrades cannot quietly enable style, import-order, or upgrade
+		// nits (such as I001, UP017, BLE001, PERF102) on repositories that did
+		// not ask for them.
+		args = append(args, "--isolated", "--select", "E4,E7,E9,F")
 	} else {
 		args = append(args, "--config", r.cfg.Ref)
 	}
@@ -1278,11 +1288,14 @@ func (r *ruff) Run(ctx context.Context, repoRoot string, files []string) ([]Find
 	// bytes on stdout. RUFF_OUTPUT_FORMAT did not override the explicit
 	// --output-format in that version; it is cleared alongside because the
 	// precedence is ruff's to change and the cost of clearing it is nothing.
-	env := analyzerEnv(nil, "RUFF_OUTPUT_FILE", "RUFF_OUTPUT_FORMAT")
+	env := &analyzerEnvOptions{unset: []string{"RUFF_OUTPUT_FILE", "RUFF_OUTPUT_FORMAT"}}
 
-	out, _, err := runCommand(ctx, repoRoot, repoRoot, "ruff", env, args...)
+	out, exit, err := runCommand(ctx, repoRoot, repoRoot, "ruff", env, args...)
 	if err != nil {
 		return nil, err
+	}
+	if exit != 0 && exit != 1 {
+		return nil, fmt.Errorf("ruff exited %d (got: %q)", exit, snippet(out))
 	}
 
 	var issues []ruffIssue
@@ -1373,9 +1386,12 @@ func (e *eslint) Run(ctx context.Context, repoRoot string, files []string) ([]Fi
 	args := []string{"--config", e.cfg.Ref, "--no-config-lookup", "--format", "json", "--no-color", "--"}
 	args = append(args, targets...)
 
-	out, _, err := runCommand(ctx, repoRoot, repoRoot, "eslint", nil, args...)
+	out, exit, err := runCommand(ctx, repoRoot, repoRoot, "eslint", nil, args...)
 	if err != nil {
 		return nil, err
+	}
+	if exit != 0 && exit != 1 {
+		return nil, fmt.Errorf("eslint exited %d (got: %q)", exit, snippet(out))
 	}
 
 	var results []eslintFile
@@ -1654,4 +1670,18 @@ func snippet(b []byte) string {
 		return s
 	}
 	return s[:max] + "…"
+}
+
+// Reads reports whether the analyzer reads a file by its extension.
+func (g *golangciLint) Reads(file string) bool { return strings.ToLower(path.Ext(file)) == ".go" }
+
+// Reads reports whether the analyzer reads a file by its extension.
+func (r *ruff) Reads(file string) bool {
+	ext := strings.ToLower(path.Ext(file))
+	return ext == ".py" || ext == ".pyi"
+}
+
+// Reads reports whether the analyzer reads a file by its extension.
+func (e *eslint) Reads(file string) bool {
+	return slices.Contains(eslintExts, strings.ToLower(path.Ext(file)))
 }

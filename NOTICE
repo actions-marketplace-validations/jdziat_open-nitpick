@@ -37,22 +37,42 @@ following components. Their licenses apply to those portions.
       https://github.com/open-telemetry/opentelemetry-go
 
 --------------------------------------------------------------------------------
-Documentation site assets
+Adapted text
 --------------------------------------------------------------------------------
 
-The documentation site, and only the site, bundles two typefaces. They are not
-part of any release binary.
+  Mira (https://github.com/miracodeai/mira)
+      Apache License 2.0
+      Copyright the Mira contributors
+      internal/prompt/templates/deep_mira_general.md and deep_mira_security.md
+      are adapted from Mira's review.jinja2 and security_review.jinja2 at commit
+      04d3491, and are the default prompts of nitpick deep-review. They are
+      prompts sent to a model as written, so they carry no header; the changes
+      made are listed here. review.deep.prompts: nitpick selects this tool's own.
 
-  Inter (website/assets/fonts/Inter-var.woff2)
+      Changes made: the assistant's name, the Mira-only output fields
+      (agent_prompt, key_issues, summary), the cache boundary and the context
+      sections this tool supplies elsewhere were removed; the severity scale and
+      the category guide were mapped to this tool's severity levels and finding
+      classes; the tool names were changed to read_file, grep_repo and
+      submit_findings; em dashes were replaced. Mira's per-language footgun lists
+      were not included.
+
+--------------------------------------------------------------------------------
+Documentation site and hub UI typefaces
+--------------------------------------------------------------------------------
+
+The documentation site and the embedded hub UI bundle two variable typefaces
+from Vercel via Fontsource. They are not part of the CLI release binary.
+
+  Geist (@fontsource-variable/geist)
       SIL Open Font License 1.1
-      Copyright (c) 2016 The Inter Project Authors
-      https://github.com/rsms/inter
+      Copyright (c) 2023 Vercel, Inc.
+      https://github.com/vercel/geist-font
 
-  JetBrains Mono (website/assets/fonts/JetBrainsMono-var.woff2)
+  Geist Mono (@fontsource-variable/geist-mono)
       SIL Open Font License 1.1
-      Copyright (c) 2020 The JetBrains Mono Project Authors
-      https://github.com/JetBrains/JetBrainsMono
+      Copyright (c) 2023 Vercel, Inc.
+      https://github.com/vercel/geist-font
 
-  Each license text ships beside the font it covers, as
-  website/assets/fonts/Inter-OFL.txt and
-  website/assets/fonts/JetBrainsMono-OFL.txt.
+  The published documentation site ships each license text under
+  assets/fonts/Geist-OFL.txt and assets/fonts/GeistMono-OFL.txt.

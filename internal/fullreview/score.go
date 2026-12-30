@@ -6,9 +6,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // A repository score is three numbers per language, each reported with the
@@ -96,12 +96,17 @@ func Score(report *review.Report, tree *vcs.Tree) Scorecard {
 		return r
 	}
 	reviewed, failed := Reviewed(report, tree)
+	reviewedSet := make(map[string]bool, len(reviewed))
 	for _, p := range reviewed {
+		reviewedSet[p] = true
 		r := row(languageOf(p))
 		r.Files++
 		r.Lines += tree.Lines[p]
 	}
 	for _, f := range report.Findings {
+		if !reviewedSet[f.Path] {
+			continue
+		}
 		r := row(languageOf(f.Path))
 		w := weight(f.Severity)
 		switch {

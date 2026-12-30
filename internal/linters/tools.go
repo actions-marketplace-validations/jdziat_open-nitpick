@@ -11,14 +11,14 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // The analyzer catalog: every deterministic tool after the first four,
@@ -94,6 +94,10 @@ type toolSpec struct {
 	prefixes []string
 	globs    []string
 
+	// requireFile names a repo-relative file that must exist for this tool
+	// to apply (for example config/application.rb for Brakeman).
+	requireFile string
+
 	isolation isolation
 
 	// shipped names the file under configs/ this package writes outside the
@@ -127,11 +131,7 @@ type toolSpec struct {
 	parse func(inv invocation, report []byte, exit int) ([]Finding, error)
 
 	// env, when set, adds environment variables for the run.
-	env map[string]string
-
-	// unsetEnv names variables cleared for the run, for tools whose
-	// environment can redirect their output.
-	unsetEnv []string
+	env func(invocation) map[string]string
 }
 
 // invocation is one run's inputs.
@@ -239,12 +239,20 @@ func errUnconfigured(name string) error {
 	return fmt.Errorf("%s is not configured; set linters.configs.%s to a configuration outside the repository", name, name)
 }
 
-func (t *catalogTool) Detect(_ context.Context, _ string, files []string) error {
+// Reads reports whether the tool reads a file by its name or extension.
+func (t *catalogTool) Reads(file string) bool { return len(t.spec.targets([]string{file})) > 0 }
+
+func (t *catalogTool) Detect(_ context.Context, repoRoot string, files []string) error {
 	if t.cfg.Err != nil {
 		return t.cfg.Err
 	}
 	if len(t.spec.targets(files)) == 0 {
 		return errNoTargets
+	}
+	if t.spec.requireFile != "" {
+		if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(t.spec.requireFile))); err != nil {
+			return errNoTargets
+		}
 	}
 	if t.spec.trusted && !t.trusted {
 		return errUntrusted(t.spec.name)
@@ -265,7 +273,7 @@ func (t *catalogTool) State() string {
 	var isolated string
 	switch t.spec.isolation {
 	case isolatedByShipped:
-		isolated = "isolated: open-nitpick's own analyzer config"
+		isolated = "isolated: nitpick's own analyzer config"
 	case isolatedByFlag:
 		isolated = "isolated"
 	case noConfig:
@@ -290,7 +298,7 @@ func (t *catalogTool) Run(ctx context.Context, repoRoot string, files []string) 
 		return nil, nil
 	}
 
-	tmp, err := os.MkdirTemp("", "open-nitpick-"+t.spec.name+"-")
+	tmp, err := os.MkdirTemp("", "nitpick-"+t.spec.name+"-")
 	if err != nil {
 		return nil, fmt.Errorf("%s: scratch directory: %w", t.spec.name, err)
 	}
@@ -315,10 +323,13 @@ func (t *catalogTool) Run(ctx context.Context, repoRoot string, files []string) 
 	}
 
 	inv := invocation{repoRoot: repoRoot, config: configPath, tmpDir: tmp}
-	env := analyzerEnv(t.spec.env, t.spec.unsetEnv...)
 
 	run := func(batch []string) ([]Finding, error) {
 		inv.files = batch
+		var env *analyzerEnvOptions
+		if t.spec.env != nil {
+			env = &analyzerEnvOptions{set: t.spec.env(inv)}
+		}
 		stdout, stderr, exit, err := runTool(ctx, repoRoot, repoRoot, t.bin(), env, t.spec.args(inv)...)
 		if err != nil {
 			return nil, err
@@ -329,6 +340,13 @@ func (t *catalogTool) Run(ctx context.Context, repoRoot string, files []string) 
 		}
 		findings, err := t.spec.parse(inv, report, exit)
 		if err != nil {
+			other := stderr
+			if t.spec.reportOnStderr {
+				other = stdout
+			}
+			if msg := strings.TrimSpace(string(other)); msg != "" {
+				return nil, fmt.Errorf("%s: %w: %s", t.spec.name, err, truncate(msg, 300))
+			}
 			return nil, fmt.Errorf("%s: %w", t.spec.name, err)
 		}
 		for i := range findings {
@@ -356,11 +374,11 @@ func (t *catalogTool) Run(ctx context.Context, repoRoot string, files []string) 
 func writeShipped(dir, name string) (string, error) {
 	content, err := shippedConfigs.ReadFile("configs/" + name)
 	if err != nil {
-		return "", fmt.Errorf("open-nitpick ships no analyzer config named %s: %w", name, err)
+		return "", fmt.Errorf("nitpick ships no analyzer config named %s: %w", name, err)
 	}
 	file := filepath.Join(dir, name)
 	if err := os.WriteFile(file, content, 0o600); err != nil {
-		return "", fmt.Errorf("write open-nitpick's analyzer config: %w", err)
+		return "", fmt.Errorf("write nitpick's analyzer config: %w", err)
 	}
 	return file, nil
 }
@@ -368,16 +386,11 @@ func writeShipped(dir, name string) (string, error) {
 // runTool is runCommand for tools whose report may be on either stream and
 // whose exit status carries meaning: it fails only when the process could not
 // be run or the context ended, and otherwise returns both streams.
-func runTool(ctx context.Context, repoRoot, workDir, name string, env []string, args ...string) (stdout, stderr []byte, exit int, err error) {
-	bin, err := resolveBinary(name, repoRoot)
+func runTool(ctx context.Context, repoRoot, workDir, name string, env *analyzerEnvOptions, args ...string) (stdout, stderr []byte, exit int, err error) {
+	cmd, err := analyzerCommand(ctx, repoRoot, workDir, name, env, args...)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("%s: %w", name, err)
+		return nil, nil, 0, err
 	}
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Dir = workDir
-	cmd.Env = env
-	cmd.WaitDelay = 5 * time.Second
 
 	var out, errs strings.Builder
 	cmd.Stdout = &out
@@ -568,16 +581,28 @@ func (l lineReport) parse(report []byte) ([]Finding, error) {
 	return findings, nil
 }
 
-// requireReport fails a parse that found nothing in output the tool's exit
-// status says should have carried findings. exit codes are per tool: the
-// caller passes the codes that mean "ran and found something".
+// requireReport fails a parse when a tool exits non-zero without readable
+// findings, or exits with a status outside its documented clean/finding codes.
 func requireReport(findings []Finding, report []byte, exit int, foundExits ...int) ([]Finding, error) {
-	for _, code := range foundExits {
-		if exit == code && len(findings) == 0 && len(strings.TrimSpace(string(report))) > 0 {
+	if exit == 0 {
+		return findings, nil
+	}
+	if slices.Contains(foundExits, exit) {
+		if len(findings) == 0 {
 			return nil, fmt.Errorf("exit %d says findings exist and none could be read from the report (got: %q)", exit, snippet(report))
 		}
+		return findings, nil
 	}
-	return findings, nil
+	return nil, fmt.Errorf("exited %d (got: %q)", exit, snippet(report))
+}
+
+// checkExit rejects process exit codes outside the tool's documented clean and
+// finding statuses so crashes that still print empty JSON never read as clean.
+func checkExit(name string, exit int, okExits ...int) error {
+	if exit == 0 || slices.Contains(okExits, exit) {
+		return nil
+	}
+	return fmt.Errorf("%s exited %d", name, exit)
 }
 
 // readJSONReport reads a report a tool wrote to a file in the scratch
@@ -710,7 +735,7 @@ func Catalog() []CatalogEntry {
 		case isolatedByFlag:
 			conf = "isolated by flag; linters.configs." + s.name + " overrides"
 		case isolatedByShipped:
-			conf = "open-nitpick's own config; linters.configs." + s.name + " overrides"
+			conf = "nitpick's own config; linters.configs." + s.name + " overrides"
 		case noConfig:
 			conf = "none"
 		default:

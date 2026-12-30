@@ -10,16 +10,55 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/security"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/security"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 func TestSecurityRejectsNoLintersFlag(t *testing.T) {
 	err := runSecurity(context.Background(), []string{"-no-linters"})
 	if err == nil || !strings.Contains(err.Error(), "no-linters") {
 		t.Fatalf("want rejection of -no-linters, got %v", err)
+	}
+}
+
+func TestSecurityAnalyzerCancellationReturnsTheCancellation(t *testing.T) {
+	root, bin := t.TempDir(), t.TempDir()
+	if output, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, output)
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("text\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n: > '" + marker + "'\nexec sleep 30\n"
+	if err := os.WriteFile(filepath.Join(bin, "gitleaks"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for ctx.Err() == nil {
+			if _, err := os.Stat(marker); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	cfg := config.Defaults()
+	cfg.Linters.Enabled = []string{"gitleaks"}
+	_, _, err := securityAnalyzersOnly(ctx, root, cfg, nil, newLogger(false, "text"))
+	cancel()
+	<-stopped
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled analyzer returned %v", err)
 	}
 }
 
@@ -40,6 +79,14 @@ func TestSecurityFailOnNoneRequiresLoudWaiver(t *testing.T) {
 	got, err := resolveSecurityFailOn(cfg, "", true)
 	if err != nil || got != config.SeverityNone {
 		t.Fatalf("waiver should allow none: got %v err %v", got, err)
+	}
+}
+
+func TestSecurityFailOnFlagNoneIgnoresCaseWhenRequiringWaiver(t *testing.T) {
+	cfg := config.Defaults()
+	_, err := resolveSecurityFailOn(cfg, " None ", false)
+	if err == nil || !strings.Contains(err.Error(), "allow-clean-with-no-gate") {
+		t.Fatalf("a case variant of none must still need the waiver, got %v", err)
 	}
 }
 
@@ -344,5 +391,35 @@ func TestSecurityScanIncompleteWithSecretFailsGate(t *testing.T) {
 	}
 	if !res.Failed {
 		t.Fatalf("incomplete scan with security findings must set Failed; findings=%+v", res.Findings)
+	}
+}
+
+func TestSecurityResultRedactsScannerAndFailureDiagnostics(t *testing.T) {
+	token := "ghp_" + strings.Repeat("Q", 36)
+	report := &review.Report{
+		Linters: []review.LinterStatus{{Linter: "gitleaks", Outcome: review.LinterFailed, State: "scanner failed " + token}},
+		Findings: []review.Finding{
+			{Class: "security", Severity: "warning", Title: "visible " + token, Rationale: "why " + token, Suggestion: "fix " + token},
+			{Class: "style", Severity: "warning", Title: "hidden " + token},
+		},
+	}
+	tree := &vcs.Tree{Skipped: []vcs.TreeSkip{{Path: "a.go", Reason: "unreadable: " + token}}}
+	out := buildSecurityResult(report, tree, nil, security.ModelStatus{Status: security.ModelFailed, Reason: "model failed " + token}, config.SeverityWarning, false)
+	raw, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rendered := range []string{string(raw), out.Text()} {
+		if strings.Contains(rendered, token) {
+			t.Error("a synthetic secret survived security report rendering")
+		}
+		for _, want := range []string{"scanner failed REDACTED", "model failed REDACTED", "unreadable: REDACTED", "visible REDACTED", "hidden REDACTED"} {
+			if !strings.Contains(rendered, want) {
+				t.Errorf("security report lost diagnostic %q", want)
+			}
+		}
+	}
+	if out.Complete || len(out.FailedStages) == 0 {
+		t.Error("redaction changed scanner completeness")
 	}
 }

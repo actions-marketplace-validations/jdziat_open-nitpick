@@ -7,10 +7,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 func TestDesignSourceCaptureKeepsBudgetOmissionsOutOfContext(t *testing.T) {
@@ -445,5 +446,42 @@ func TestDesignSourceCaptureReportsEachFailedRequestOnce(t *testing.T) {
 	}
 	if !slices.Equal(gone, []string{"pkg02/f01.go"}) {
 		t.Errorf("omitted %v, want only pkg02/f01.go", gone)
+	}
+}
+
+// stop must not return while a worker is still inside the caller's fetcher,
+// or the caller may tear down what the fetcher closes over.
+func TestFetchStreamStopWaitsForWorkersInsideTheFetcher(t *testing.T) {
+	var running atomic.Int32
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	fetch := func(_ context.Context, name string) ([]byte, error) {
+		running.Add(1)
+		defer running.Add(-1)
+		entered <- struct{}{}
+		<-release
+		return nil, nil
+	}
+	s := newFetchStream(t.Context(), []string{"a", "b"}, 2, fetch)
+	<-entered
+	<-entered
+	go func() { time.Sleep(30 * time.Millisecond); close(release) }()
+	s.stop()
+	if n := running.Load(); n != 0 {
+		t.Errorf("%d fetches still running after stop returned", n)
+	}
+}
+
+// A walk whose context is already done starts nothing, every time. A select over a free
+// slot and a done context picks at random, so one attempt would pass about half the time.
+func TestInParallelOnACancelledContextStartsNoWork(t *testing.T) {
+	for attempt := range 200 {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var started atomic.Int32
+		inParallel(ctx, 100, func(int) { started.Add(1) })
+		if n := started.Load(); n != 0 {
+			t.Fatalf("attempt %d: %d callbacks started after the context was done", attempt, n)
+		}
 	}
 }

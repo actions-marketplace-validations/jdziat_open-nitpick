@@ -1,61 +1,44 @@
 # How a review runs
 
-Seven stages take a diff to posted comments. Each one below says what it drops
-or rewrites and what the run reports when it does, because a review that
-quietly skipped part of a change reads exactly like one that found nothing in
-it.
+Every review moves a diff through seven stages. Each stage discloses what it skipped, dropped, or failed so a partial run never looks like a clean pass.
 
-```
-diff → select and batch files → review each batch → triage → anchor → render → publish
+```text
+diff -> select & batch -> analyzers + review agent -> filter & critique -> anchor -> render -> publish
 ```
 
-## Select
+## 1. Select
 
-Select drops ignored, binary, deleted, and generated files. A review that
-quietly skipped half the diff would otherwise look identical to a clean one, so
-the exclusions are reported, with one deliberate exception and two places to
-look. *Files not reviewed* lists them all except the ones matching your ignore
-list, because `go mod vendor` is hundreds of files and those patterns are your
-own. An ignored file is still not silent where it matters: a changed `.go` file
-an analyzer would otherwise have read is named under *Analyzed less than it ran
-over*, and a change where **everything** was set aside opens by saying that
-nothing in it was reviewed.
+Drops ignored, binary, deleted, and generated files. Everything excluded outside your own ignore patterns is listed under *Files not reviewed*. If an ignore pattern hides a file that an analyzer would otherwise inspect, the file is still disclosed under *Analyzed less than it ran over*. When every changed file is excluded, the summary states directly that nothing was reviewed.
 
-## Batch
+## 2. Batch
 
-Batch groups files under a token budget, attaching whole file contents where
-they fit and a window around the changes where they do not.
+Groups eligible files under the configured token budget. Files that fit are sent in full; larger files send a window around changed hunks.
 
-## Review
+## 3. Analyze and review
 
-Review runs batches concurrently. One failed batch is logged and skipped;
-*every* batch failing is an error rather than a "no issues found".
+Static analyzers run alongside the model pass (after agent loops finish so analyzer text never enters agent prompts):
 
-## Triage
+- **`nitpick fast-review`**: runs single-pass diff requests with reasoning off and no tool loop, returning at most ten findings.
+- **`nitpick review` (default)**: runs a compact parallel wave with reasoning off over up to 5 turns (up to 3 balanced sweep shards plus the security agent on batches of 3 or more files, or general plus security on smaller batches) using `read_file`, `grep_repo`, and `list_files`.
+- **`nitpick deep-review`**: runs general and security agents in parallel for up to 10 turns each alongside a bounded production-file sweep (up to 6 balanced shards, 6 turns each, `low` reasoning) with reasoning-off forced submissions.
+- **`nitpick swarm-review`**: runs `N` concurrent peers (default 4, up to 10 turns each) over one asynchronous message board per batch with specialist lenses, production-first focus sharding, and inline `[Live board update]` pushes. When `models.ensemble` is set, peers fan out round-robin across those models on the same board; when `models.validate` is set, an active `overseer` peer supervises the board.
+- **`-profile engineering`**: stays on the single-pass engine to pack design tasks under its own batch limits.
 
-Triage merges duplicates across batches, drops unsupported findings, and writes
-the walkthrough. It may reword and merge, but it cannot invent findings for
-files nobody reported on.
+On remote pull requests without a local checkout of the PR head, agents read files through the forge API without `grep_repo`. If one batch fails, nitpick logs and skips it while marking coverage incomplete. If every batch fails, the command exits with an error instead of returning zero findings.
 
-## Anchor
+## 4. Filter and critique (or triage)
 
-Anchor snaps near-miss line numbers onto real changed lines and drops findings
-that cannot be placed, so comments land where they belong. An *analyzer*
-finding dropped here is counted and published rather than discarded quietly,
-under *Analyzed less than it ran over*.
+- **Agent modes (`review`, `deep-review`, `swarm-review`)**: applies the confidence floor (`0.70` in default `review`, `0.60` in `deep-review` and `swarm-review`), runs a parallel chunked tool-backed critique pass (up to 4 turns in `review`, up to 5 turns in `deep-review` and `swarm-review`, routed to `models.validate` when configured) against the cited code and any swarm board digest, merges surviving duplicates (preserving distant sites), and applies the low-priority cap (`8` by default). Unsupported claims are withheld with a recorded reason.
+- **Single-pass modes (`fast-review`, `-profile engineering`, `improve`, whole-tree)**: runs triage or a lightweight diff recheck to merge duplicates and write a walkthrough without inventing findings for unread files.
 
-## Render
+## 5. Anchor
 
-Render turns surviving findings into comments: a title, the rationale, and a
-suggestion where one applies as a `suggestion` block the forge can commit. The
-walkthrough and the file table become the summary comment.
+Snaps near-miss line numbers onto valid changed lines and drops findings that cannot be placed on the diff. Any analyzer finding dropped at anchor time is counted and reported under *Analyzed less than it ran over*.
 
-## Publish
+## 6. Render
 
-Publish posts them. On a re-run it posts only what is new, edits what moved, and
-resolves the threads whose findings the change has since fixed;
-`review.incremental` and `review.resolve_superseded` govern both. A run that
-reviewed only part of the diff still publishes, and says so: the summary names
-the batches that failed and counts only the files it reviewed, because a
-partial review that reads like a complete one is the failure mode this pipeline
-is built to avoid.
+Formats surviving findings with severity, rationale, provenance, and commit-ready `suggestion` blocks when applicable. The walkthrough, coverage receipt, and file table form the summary comment.
+
+## 7. Publish
+
+Posts results to the configured target (terminal, SARIF, GitHub PR comments, or MCP response). On GitHub re-runs, `review.incremental` reuses valid prior work and `review.resolve_superseded` resolves threads fixed by newer commits. Partial runs still publish, naming failed batches and counting only reviewed files.

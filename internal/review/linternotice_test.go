@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
 )
 
 // statuses is the roster of a run where one analyzer ran, one was expected and
@@ -80,7 +80,7 @@ func TestAnalyzerStatusesSurviveSummariesBeingOff(t *testing.T) {
 
 	report := &Report{Summary: "Walkthrough.", Plan: &bundle.Plan{}, Linters: statuses()}
 
-	out := renderSummary(report, cfg)
+	out := Render(report, diff.Files{}, cfg).Summary
 	if !strings.Contains(out, "golangci-lint") {
 		t.Errorf("summaries off suppressed the analyzer roster:\n%s", out)
 	}

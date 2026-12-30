@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/nitpick-oss/nitpick/internal/sem"
 	"path"
 	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // SourceLimits bounds the inventory used to discover design dependencies and callers.
@@ -261,30 +262,22 @@ type pendingListing struct {
 const readConcurrency = 8
 
 // inParallel runs fn for each index below n, at most readConcurrency at once,
-// and returns when all have finished. No fn starts after ctx is done: the loop
-// watches ctx while it waits for a slot and re-checks after taking one, so a
-// cancellation is not overtaken by a slot freeing.
+// and returns when all have finished. No fn starts after ctx is done.
 func inParallel(ctx context.Context, n int, fn func(i int)) {
 	if n == 0 {
 		return
 	}
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, readConcurrency)
-spawn:
 	for i := 0; i < n; i++ {
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-			break spawn
-		}
-		if ctx.Err() != nil {
-			<-slots
+		release, err := sem.Acquire(ctx, slots)
+		if err != nil {
 			break
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() { <-slots }()
+			defer release()
 			fn(i)
 		}()
 	}
@@ -357,6 +350,7 @@ type fetchStream struct {
 	cursor   int
 	stopped  bool
 	once     sync.Once
+	workers  sync.WaitGroup
 }
 
 func newFetchStream(ctx context.Context, want []string, window int, fetch ContentFetcher) *fetchStream {
@@ -378,8 +372,12 @@ func newFetchStream(ctx context.Context, want []string, window int, fetch Conten
 		s.todo <- i
 	}
 	close(s.todo)
+	s.workers.Add(window)
 	for w := 0; w < window; w++ {
-		go s.worker()
+		go func() {
+			defer s.workers.Done()
+			s.worker()
+		}()
 	}
 	return s
 }
@@ -429,11 +427,14 @@ func (s *fetchStream) discard() {
 	s.next()
 }
 
+// stop waits for workers so none is still inside the caller's fetcher when
+// CaptureDesignSources returns; a fetch already running finishes first.
 func (s *fetchStream) stop() {
 	s.once.Do(func() {
 		s.stopped = true
 		close(s.stopCh)
 	})
+	s.workers.Wait()
 }
 
 // invalidSourcePath reports a name that must not be read: not canonical, or

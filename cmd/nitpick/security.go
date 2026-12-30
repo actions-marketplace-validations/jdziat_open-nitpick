@@ -12,14 +12,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/linters"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/security"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/linters"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/security"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // runSecurity scans a tree for security issues: required deterministic
@@ -40,6 +41,7 @@ func runSecurity(ctx context.Context, args []string) error {
 	fs.BoolVar(&asJSON, "json", false, "print the result as JSON")
 	fs.StringVar(&failOnFlag, "fail-on", "", "override security.fail_on (nit, info, warning, error, critical, none)")
 	fs.BoolVar(&allowNone, "allow-clean-with-no-gate", false, "permit fail_on none to green a complete run (loud waiver)")
+	f.insights.register(fs)
 	fs.BoolVar(&f.verbose, "v", false, "verbose logging")
 	fs.StringVar(&f.logFormat, "log-format", "text", "log format: text or json")
 	fs.Usage = func() {
@@ -62,6 +64,9 @@ Flags:`)
 		}
 	}
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := f.insights.check(); err != nil {
 		return err
 	}
 
@@ -176,12 +181,22 @@ func securityScan(ctx context.Context, f *reviewFlags, paths []string, noModel b
 	}
 
 	applySecurityOverlay(cfg)
+	if failOn != config.SeverityNone && failOn.Valid() && cfg.Review.MinSeverity.Rank() > failOn.Rank() {
+		cfg.Review.MinSeverity = failOn
+	}
 	gateWaived := failOn == config.SeverityNone && allowNone
+	f.insights.repoDir = repo
+	f.insights.useServer(cfg, log)
+	if err := f.insights.check(); err != nil {
+		log.Warn("insights unavailable for security scan", "error", err)
+		f.insights.url = ""
+	}
 
 	var (
-		report *review.Report
-		tree   *vcs.Tree
-		model  security.ModelStatus
+		report    *review.Report
+		tree      *vcs.Tree
+		model     security.ModelStatus
+		startedAt = time.Now()
 	)
 
 	switch {
@@ -194,11 +209,13 @@ func securityScan(ctx context.Context, f *reviewFlags, paths []string, noModel b
 	default:
 		report, tree, err = securityTreeReview(ctx, f, cfg, paths, log)
 		if err != nil {
+			reportInsights(ctx, &f.insights, cfg, repo, log, resultError, report, vcs.Ref{Head: vcs.Worktree}, startedAt)
 			return nil, err
 		}
 		model = modelStatusFromReport(report)
 	}
 	if err != nil {
+		reportInsights(ctx, &f.insights, cfg, repo, log, resultError, report, vcs.Ref{Head: vcs.Worktree}, startedAt)
 		return nil, err
 	}
 	if tree == nil {
@@ -208,31 +225,48 @@ func securityScan(ctx context.Context, f *reviewFlags, paths []string, noModel b
 		return nil, errors.New("security scan produced no report")
 	}
 
-	required := securityRequiredIDs(cfg)
+	res := buildSecurityResult(report, tree, securityRequiredIDs(cfg), model, failOn, gateWaived)
+	result := resultClean
+	switch {
+	case !res.Complete:
+		result = resultError
+	case res.Failed:
+		result = resultFindings
+	}
+	reportInsights(ctx, &f.insights, cfg, repo, log, result, report, vcs.Ref{Head: vcs.Worktree}, startedAt)
+	return res, nil
+}
+
+func buildSecurityResult(report *review.Report, tree *vcs.Tree, required []string, model security.ModelStatus, failOn config.Severity, gateWaived bool) *SecurityResult {
 	roster := security.BuildRoster(report.Linters, required, model, gateWaived)
+	for i := range roster.Scanners {
+		roster.Scanners[i].Reason = security.RedactSecrets(roster.Scanners[i].Reason)
+	}
+	roster.Model.Reason = security.RedactSecrets(roster.Model.Reason)
+	for i, stage := range roster.FailedStages {
+		roster.FailedStages[i] = security.RedactSecrets(stage)
+	}
 
 	out := &SecurityResult{
 		Scanners:     roster.Scanners,
 		Model:        roster.Model,
 		Complete:     roster.Complete,
-		FailedStages: append([]string(nil), roster.FailedStages...),
+		FailedStages: roster.FailedStages,
 		FailOn:       string(failOn),
 		GateWaived:   gateWaived,
 		CoverageNote: "complete means required instruments finished, not that every language had a SAST; Python/JS need Semgrep configured for required SAST coverage",
 	}
 	for _, s := range tree.Skipped {
-		out.Skipped = append(out.Skipped, bundle.PromptSafe(s.Path)+": "+s.Reason)
-		// Oversized files never reach scanners; treating the run as complete
+		detail := security.RedactSecrets(bundle.PromptSafe(s.Path) + ": " + s.Reason)
+		out.Skipped = append(out.Skipped, detail)
+		// Oversized or unreadable files never reach scanners; treating the run as complete
 		// would greenwash a secret or vuln that lived only in the omitted file.
-		if strings.Contains(s.Reason, "larger than") {
+		if strings.Contains(s.Reason, "larger than") || strings.HasPrefix(s.Reason, "unreadable:") {
 			out.Complete = false
-			out.FailedStages = append(out.FailedStages, bundle.PromptSafe(s.Path)+": "+s.Reason)
+			out.FailedStages = append(out.FailedStages, detail)
 		}
 	}
 
-	for i := range report.Findings {
-		security.RedactFinding(&report.Findings[i])
-	}
 	kept, hidden := partitionSecurityFindings(report.Findings)
 	for _, fd := range hidden {
 		out.Hidden = append(out.Hidden, findingFromReview(fd))
@@ -240,7 +274,7 @@ func securityScan(ctx context.Context, f *reviewFlags, paths []string, noModel b
 	// Failed is independent of Complete. An incomplete roster used to leave
 	// Failed false, so a JSON consumer read a clean gate beside a critical finding.
 	finalizeSecurityGate(out, failOn, kept)
-	return out, nil
+	return out
 }
 
 // finalizeSecurityGate records the kept findings and whether they meet failOn.
@@ -270,6 +304,7 @@ func partitionSecurityFindings(in []review.Finding) (kept, hidden []review.Findi
 }
 
 func findingFromReview(fd review.Finding) Finding {
+	security.RedactFinding(&fd)
 	return Finding{
 		Path: fd.Path, Line: fd.Line, Severity: fd.Severity, Class: fd.Class,
 		Title: fd.Title, Rationale: fd.Rationale, Suggestion: fd.Suggestion,
@@ -284,6 +319,9 @@ func resolveSecurityFailOn(cfg *config.Config, flag string, allowNone bool) (con
 		if !failOn.Valid() {
 			return "", fmt.Errorf("invalid -fail-on %q", flag)
 		}
+		// Later gates compare against the canonical value, so " None " must not
+		// slip past the waiver check that compares to "none".
+		failOn = config.Severity(failOn.String())
 	}
 	if failOn == config.SeverityNone && !allowNone {
 		return "", fmt.Errorf("security.fail_on none requires -allow-clean-with-no-gate (or MCP allow_clean_with_no_gate)")
@@ -322,11 +360,23 @@ func refuseSeverityMute(cfg *config.Config, gate config.Severity) error {
 }
 
 func applySecurityOverlay(cfg *config.Config) {
+	if cfg.Linters.Mode == config.LinterOff {
+		cfg.Linters.Mode = config.LinterAuto
+	}
 	cfg.Linters.ForceGosec = true
 	cfg.Review.RelatedContext = true
 	cfg.Review.RelatedContextCallers = true
 	cfg.Review.MaxFiles = 1 << 30
 	cfg.Review.Incremental = false
+	// Lower review.min_severity so a repo's PR floor (e.g. error/critical)
+	// cannot silently drop security findings or advisories below the gate.
+	floor := cfg.Security.FailOn
+	if floor == config.SeverityNone || !floor.Valid() {
+		floor = config.SeverityInfo
+	}
+	if cfg.Review.MinSeverity.Rank() > floor.Rank() {
+		cfg.Review.MinSeverity = floor
+	}
 	// Advisories must count toward the security gate, not be capped away.
 	if !cfg.Linters.MaxSeverity.AtLeast(config.SeverityCritical) {
 		cfg.Linters.MaxSeverity = config.SeverityCritical
@@ -388,6 +438,9 @@ func securityTreeReview(ctx context.Context, f *reviewFlags, cfg *config.Config,
 	runCfg := *cfg
 	sec := cfg.Models.ResolveSecurity()
 	runCfg.Models.Review = &sec
+	runCfg.Models.Routes = nil
+	runCfg.Models.Ensemble = nil
+	runCfg.Models.ValidateEnsemble = nil
 	engine, err := newEngine(ctx, f, repo, &runCfg, tree, ref, log)
 	if err != nil {
 		return nil, nil, err
@@ -397,6 +450,9 @@ func securityTreeReview(ctx context.Context, f *reviewFlags, cfg *config.Config,
 	// The person running this on their checkout is the policy's author.
 	engine.Policy = nil
 	report, err := engine.Review(ctx, ref)
+	if engine.ModelCalls != nil && report != nil {
+		report.ModelCalls = engine.ModelCalls()
+	}
 	if err != nil && (!errors.Is(err, review.ErrPublish) || report == nil) {
 		return nil, nil, err
 	}
@@ -416,6 +472,9 @@ func securityAnalyzersOnly(ctx context.Context, repo string, cfg *config.Config,
 	}
 	set := linters.New(repo, cfg, log)
 	found, runErr := set.Run(ctx, files)
+	if err := ctx.Err(); err != nil {
+		return nil, tree, err
+	}
 	report := &review.Report{
 		Findings:         found,
 		AnalyzerFindings: append([]review.Finding(nil), found...),

@@ -4,11 +4,11 @@ The pre-registered protocol for issue #84, written before the run.
 
 What exists today is one corpus and one result: six seeded plants and six
 controls on `z-ai/glm-5.3-flash`, recall 0.75 to 1.00, noise 0.50 to 0.33 per
-review ([Findings](findings.md#retrieved-knowledge-and-a-pre-registration-i-got-wrong-2026-09-08)).
+review ([Findings](findings.md#retrieved-knowledge-and-a-pre-registered-threshold-the-corpus-could-not-meet-2026-09-08)).
 Every plant has a matching corpus entry by construction, and the entries were
 written by the same author as the fixtures that retrieve them. It establishes
 that retrieval works. It says nothing about whether the corpus covers defects a
-repository actually has, which is the only question that decides whether
+repository has, which is the only question that decides whether
 `review.knowledge` should ever default on.
 
 The registration is [`internal/evals/testdata/knowledge-eval/preregistration.yaml`](../internal/evals/testdata/knowledge-eval/preregistration.yaml)
@@ -34,10 +34,10 @@ handling, parser behaviour and configuration logic:
 | typescript-eslint/typescript-eslint | TypeScript | parser edge cases, configuration merging, AST traversal, misleading diagnostics |
 | rust-lang/cargo | Rust | filesystem behaviour, cancellation, resource lifetime, platform differences |
 
-Ten independently adjudicated bug fixes per repository, giving 40 pre-fix
-snapshots, 40 repaired snapshots and 20 clean changes. Real parent-to-commit
-diffs against a full checkout: a synthetic diff that re-adds every file is a
-different measurement wearing this one's name.
+Ten independently adjudicated bug fixes per repository give 40 pre-fix
+snapshots, 40 repaired snapshots, and 20 clean changes. Each row uses a real
+parent-to-commit diff against a full checkout. A synthetic diff that re-adds
+every file measures a different task.
 
 `rust-lang/cargo` is reserved as the holdout, named here rather than after the
 fact. The reservation is a whole repository rather than a sample of rows,
@@ -49,7 +49,7 @@ refactor commit is not evidence the old code was defective, and authorship is
 never the label. Style and slop get a separate manually labelled slice from the
 same repositories, with counterexamples.
 
-open-nitpick's own three historical bugs stay a diagnostic corpus, with the
+nitpick's own three historical bugs stay a diagnostic corpus, with the
 selection bias stated: we already know those targets.
 
 ### The selection, frozen 2026-09-08
@@ -71,13 +71,11 @@ with no stated defect were excluded on that rule.
 A pre-fix row reviews the parent commit and its repaired twin reviews the fix,
 so both halves are the same pair of commits read from opposite ends.
 
-Two limits belong in the results rather than in a footnote. The fixes were
-adjudicated by one reader: independent here means chosen without reference to
-the knowledge corpus, which the rule enforces, and not that a second person
-checked them. And a clean change is a merged refactor with no bug label and no
-later revert, which is a proxy: nobody can show a change introduced no defect,
-so a finding on one of these is unsupported only in the sense that the
-repository's own history never recorded it.
+The fixes were adjudicated by one reader. Independent means selected without
+consulting the knowledge corpus, not verified by a second reviewer. Clean
+changes are merged refactors with no bug label and no later revert. That is a
+proxy because history cannot prove absence of defects, so a finding on one of
+these is unsupported only in the sense that history never recorded it.
 
 ## The thresholds
 

@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // catalog lists every analyzer beyond the hand-written four.
@@ -93,7 +93,8 @@ func brakemanSpec() toolSpec {
 	}
 	return toolSpec{
 		name: "brakeman", auto: true, languages: "Ruby on Rails (security)",
-		exts: []string{".rb", ".erb", ".haml", ".slim"},
+		exts:        []string{".rb", ".erb", ".haml", ".slim"},
+		requireFile: "config/application.rb",
 		// Brakeman scans an application, not a file list; it is asked for
 		// the whole app and the diff's own filter keeps what landed on a
 		// changed line. --config-file and --ignore-config point at shipped
@@ -101,16 +102,25 @@ func brakemanSpec() toolSpec {
 		// from the tree is read.
 		isolation: isolatedByShipped, shipped: "brakeman.yml",
 		args: func(inv invocation) []string {
-			return []string{"--quiet", "--no-pager", "--no-color", "--no-exit-on-warn", "--no-exit-on-error",
+			return []string{"--quiet", "--no-pager", "--no-color", "--no-exit-on-warn",
 				"--format", "json", "--config-file", inv.config, "--ignore-config", inv.report("brakeman.ignore"),
 				"--only-files", strings.Join(inv.files, ","), "--path", inv.repoRoot}
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if exit != 0 && exit != 3 {
+				return nil, fmt.Errorf("brakeman exited %d", exit)
+			}
 			var out struct {
 				Warnings []warning `json:"warnings"`
+				Errors   []struct {
+					Message string `json:"error"`
+				} `json:"errors"`
 			}
 			if err := decodeJSON(report, &out); err != nil {
 				return nil, fmt.Errorf("parse brakeman output: %w", err)
+			}
+			if len(out.Errors) > 0 {
+				return nil, fmt.Errorf("brakeman reported %d error(s): %s", len(out.Errors), out.Errors[0].Message)
 			}
 			var findings []Finding
 			for _, w := range out.Warnings {
@@ -146,10 +156,21 @@ func shellcheckSpec() toolSpec {
 		exts:      []string{".sh", ".bash", ".ksh", ".dash"},
 		isolation: isolatedByFlag,
 		args: func(inv invocation) []string {
-			// --norc is the isolation: no .shellcheckrc from the tree.
-			return append([]string{"--norc", "-f", "json1", "--"}, inv.files...)
+			// --rcfile overrides repository .shellcheckrc when an operator
+			// supplies a config; passing --norc alongside --rcfile makes
+			// shellcheck ignore the --rcfile, so the two stay mutually exclusive.
+			args := []string{"-f", "json1"}
+			if inv.config != "" {
+				args = append(args, "--rcfile", inv.config)
+			} else {
+				args = append(args, "--norc")
+			}
+			return append(append(args, "--"), inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("shellcheck", exit, 1); err != nil {
+				return nil, err
+			}
 			var out struct {
 				Comments []comment `json:"comments"`
 			}
@@ -199,6 +220,9 @@ func hadolintSpec() toolSpec {
 			return append([]string{"--no-color", "-f", "json", "--config", inv.config, "--"}, inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("hadolint", exit, 1); err != nil {
+				return nil, err
+			}
 			var issues []issue
 			if err := decodeJSON(report, &issues); err != nil {
 				return nil, fmt.Errorf("parse hadolint output: %w", err)
@@ -247,6 +271,9 @@ func actionlintSpec() toolSpec {
 			return append([]string{"-no-color", "-format", "{{json .}}", "-config-file", inv.config, "--"}, inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("actionlint", exit, 1); err != nil {
+				return nil, err
+			}
 			var issues []issue
 			if err := decodeJSON(report, &issues); err != nil {
 				return nil, fmt.Errorf("parse actionlint output: %w", err)
@@ -293,6 +320,9 @@ func zizmorSpec() toolSpec {
 			return append([]string{"--format", "json", "--no-online-audits", "--config", inv.config, "--"}, inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("zizmor", exit, 10, 11, 12, 13, 14); err != nil {
+				return nil, err
+			}
 			var items []finding
 			if err := decodeJSON(report, &items); err != nil {
 				return nil, fmt.Errorf("parse zizmor output: %w", err)
@@ -339,18 +369,30 @@ func gitleaksSpec() toolSpec {
 	return toolSpec{
 		name: "gitleaks", auto: true, languages: "secrets in any file",
 		// Everything text-like; the secret is what matters, not the language.
-		exts: []string{".go", ".py", ".js", ".ts", ".tsx", ".jsx", ".rb", ".php", ".java", ".kt", ".rs", ".cs", ".swift", ".scala",
-			".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".conf", ".env", ".sh", ".bash", ".ps1", ".tf", ".tfvars", ".xml",
-			".properties", ".txt", ".md", ".sql", ".c", ".cc", ".cpp", ".h", ".hpp", ".lua", ".pl", ".ex", ".exs", ".dart", ".m", ".mm"},
-		names: []string{"Dockerfile", "Makefile", "Jenkinsfile"}, prefixes: []string{".env"},
+		exts: []string{".go", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte", ".html",
+			".rb", ".erb", ".haml", ".slim", ".php", ".java", ".kt", ".rs", ".cs", ".swift", ".scala",
+			".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".conf", ".env", ".sh", ".bash", ".ps1",
+			".tf", ".tfvars", ".hcl", ".tfstate", ".bicep", ".xml", ".properties", ".txt", ".md", ".sql",
+			".c", ".cc", ".cpp", ".h", ".hpp", ".lua", ".pl", ".ex", ".exs", ".dart", ".m", ".mm",
+			".pem", ".key", ".p8", ".crt"},
+		names: []string{"Dockerfile", "Makefile", "Jenkinsfile",
+			".npmrc", ".pypirc", ".netrc", ".htpasswd", ".pgpass", "id_rsa", "id_ed25519"},
+		prefixes:  []string{".env"},
 		isolation: isolatedByShipped, shipped: "gitleaks.toml",
 		perFile: true,
 		args: func(inv invocation) []string {
+			// Remove any prior per-file report so a failing run cannot be masked by stale output.
+			_ = os.Remove(inv.report("gitleaks.json"))
 			return []string{"detect", "--no-git", "--no-banner", "--exit-code", "0", "--redact",
-				"--config", inv.config, "--report-format", "json", "--report-path", inv.report("gitleaks.json"),
+				"--config", inv.config, "--gitleaks-ignore-path", inv.report("gitleaks.ignore"),
+				"--report-format", "json", "--report-path", inv.report("gitleaks.json"),
 				"--source", inv.abs()[0]}
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			defer func() { _ = os.Remove(inv.report("gitleaks.json")) }()
+			if exit != 0 {
+				return nil, fmt.Errorf("gitleaks exited %d", exit)
+			}
 			data, err := readJSONReport(inv, "gitleaks.json")
 			if err != nil {
 				return nil, err
@@ -389,10 +431,23 @@ func cppcheckSpec() toolSpec {
 		args: func(inv invocation) []string {
 			// No --inline-suppr: an inline suppression is the tree's policy.
 			// No --project: a project file is the tree's configuration.
-			return append([]string{"--quiet", "--enable=warning,performance,portability",
-				"--template={file}\t{line}\t{severity}\t{id}\t{message}", "--"}, inv.files...)
+			// cppcheck rejects "--" as an unrecognized option; safePaths drops
+			// leading-dash paths, and prefixing "./" guards direct callers too.
+			args := make([]string, 0, 3+len(inv.files))
+			args = append(args, "--quiet", "--enable=warning,performance,portability",
+				"--template={file}\t{line}\t{severity}\t{id}\t{message}")
+			for _, f := range inv.files {
+				if strings.HasPrefix(f, "-") {
+					f = "./" + f
+				}
+				args = append(args, f)
+			}
+			return args
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("cppcheck", exit); err != nil {
+				return nil, fmt.Errorf("%w (got: %q)", err, snippet(report))
+			}
 			return lineReport{re: re, severity: cppcheckSeverity, fallback: config.SeverityWarning}.parse(report)
 		},
 	}
@@ -421,7 +476,13 @@ func luacheckSpec() toolSpec {
 		exts:      []string{".lua"},
 		isolation: isolatedByFlag,
 		args: func(inv invocation) []string {
-			return append([]string{"--no-config", "--codes", "--no-color", "--formatter", "plain", "--"}, inv.files...)
+			args := []string{"--codes", "--no-color", "--formatter", "plain"}
+			if inv.config != "" {
+				args = append(args, "--config", inv.config)
+			} else {
+				args = append(args, "--no-config")
+			}
+			return append(append(args, "--"), inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
 			f, _ := lineReport{re: re, severity: func(w string) config.Severity {
@@ -466,19 +527,13 @@ func checkmakeSpec() toolSpec {
 			return []string{"--config", inv.config, "--format", "{{.FileName}}\t{{.LineNumber}}\t{{.Rule}}\t{{.Violation}}\n", inv.files[0]}
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
-			// Output the parser cannot read is an error, as it is for every
-			// other parser here: dropping it published a failed run as a
-			// clean Makefile.
-			f, err := lineReport{re: re, fallback: config.SeverityNit}.parse(report)
-			if err != nil {
-				return nil, err
-			}
+			f, _ := lineReport{re: re, fallback: config.SeverityNit}.parse(report)
 			for i := range f {
 				if f[i].Path == "" {
 					f[i].Path = inv.files[0]
 				}
 			}
-			return f, nil
+			return requireReport(f, report, exit, 1)
 		},
 	}
 }
@@ -600,6 +655,9 @@ func stylelintSpec() toolSpec {
 			return append([]string{"--formatter", "json", "--no-color", "--config", inv.config, "--"}, inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("stylelint", exit, 2); err != nil {
+				return nil, err
+			}
 			var results []result
 			if err := decodeJSON(report, &results); err != nil {
 				return nil, fmt.Errorf("parse stylelint output: %w", err)
@@ -636,6 +694,9 @@ func htmlhintSpec() toolSpec {
 			return append([]string{"--format", "json", "--nocolor", "--config", inv.config}, inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("htmlhint", exit, 1); err != nil {
+				return nil, err
+			}
 			var files []file
 			if err := decodeJSON(report, &files); err != nil {
 				return nil, fmt.Errorf("parse htmlhint output: %w", err)
@@ -668,7 +729,13 @@ func markdownlintSpec() toolSpec {
 		},
 		reportOnStderr: true, // markdownlint-cli prints --json results to stderr
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("markdownlint", exit, 1); err != nil {
+				return nil, err
+			}
 			if strings.TrimSpace(string(report)) == "" {
+				if exit != 0 {
+					return nil, fmt.Errorf("markdownlint exited %d with an empty report", exit)
+				}
 				return nil, nil
 			}
 			var issues []issue
@@ -715,6 +782,9 @@ func rubocopSpec() toolSpec {
 			return append([]string{"--format", "json", "--no-color", "--config", inv.config, "--disable-pending-cops", "--"}, inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("rubocop", exit, 1); err != nil {
+				return nil, err
+			}
 			var out struct {
 				Files []file `json:"files"`
 			}
@@ -757,6 +827,9 @@ func detektSpec() toolSpec {
 				"--report", "sarif:" + inv.report("detekt.sarif")}
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("detekt", exit, 2); err != nil {
+				return nil, err
+			}
 			data, err := readJSONReport(inv, "detekt.sarif")
 			if err != nil {
 				return nil, err
@@ -783,6 +856,9 @@ func swiftlintSpec() toolSpec {
 			return append([]string{"lint", "--quiet", "--reporter", "json", "--no-cache", "--config", inv.config, "--"}, inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("swiftlint", exit, 2); err != nil {
+				return nil, err
+			}
 			var vs []violation
 			if err := decodeJSON(report, &vs); err != nil {
 				return nil, fmt.Errorf("parse swiftlint output: %w", err)
@@ -810,6 +886,9 @@ func pmdSpec() toolSpec {
 				"-d", strings.Join(inv.abs(), ",")}
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("pmd", exit, 4); err != nil {
+				return nil, err
+			}
 			data, err := readJSONReport(inv, "pmd.sarif")
 			if err != nil {
 				return nil, err
@@ -842,6 +921,9 @@ func phpstanSpec() toolSpec {
 			return append([]string{"analyse", "--error-format", "json", "--no-progress", "--no-ansi", "--no-interaction", "-c", inv.config, "--"}, inv.files...)
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("phpstan", exit, 1); err != nil {
+				return nil, err
+			}
 			var out struct {
 				Files map[string]struct {
 					Messages []struct {
@@ -908,7 +990,13 @@ func clippySpec() toolSpec {
 					break
 				}
 			})
-			return findings, err
+			if err != nil {
+				return nil, err
+			}
+			if exit != 0 && len(findings) == 0 {
+				return nil, fmt.Errorf("cargo clippy exited %d with no diagnostics", exit)
+			}
+			return findings, nil
 		},
 	}
 }
@@ -930,6 +1018,9 @@ func checkovSpec() toolSpec {
 			return args
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("checkov", exit, 1); err != nil {
+				return nil, err
+			}
 			data, err := readReportDir(inv, "checkov")
 			if err != nil {
 				return nil, err
@@ -959,6 +1050,9 @@ func tflintSpec() toolSpec {
 			return args
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("tflint", exit, 2); err != nil {
+				return nil, err
+			}
 			return parseSARIF(report, config.SeverityWarning)
 		},
 	}
@@ -975,6 +1069,12 @@ func osvScannerSpec() toolSpec {
 			return []string{"scan", "source", "--format", "sarif", "--config", inv.config, "--lockfile", inv.abs()[0]}
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			// osv-scanner exits 0 when clean and 1 when vulnerabilities are found;
+			// any other code (such as 127 on network/API failure) is an error even
+			// if stdout still carries an empty SARIF document.
+			if exit != 0 && exit != 1 {
+				return nil, fmt.Errorf("osv-scanner exited %d", exit)
+			}
 			findings, err := parseSARIF(report, config.SeverityWarning)
 			if err != nil {
 				return nil, err
@@ -1018,6 +1118,9 @@ func bufSpec() toolSpec {
 			return args
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("buf", exit, 100); err != nil {
+				return nil, err
+			}
 			var findings []Finding
 			err := jsonLines(report, func(raw json.RawMessage) {
 				var rec struct {
@@ -1031,22 +1134,38 @@ func bufSpec() toolSpec {
 				}
 				findings = append(findings, Finding{Path: rec.Path, Line: rec.StartLine, Rule: rec.Type, Message: rec.Message, Severity: config.SeverityNit})
 			})
-			return findings, err
+			if err != nil {
+				return nil, err
+			}
+			if exit == 100 && len(findings) == 0 {
+				return nil, fmt.Errorf("buf exited %d with no readable findings", exit)
+			}
+			return findings, nil
 		},
 	}
 }
+
+// Invoke-ScriptAnalyzer has no LiteralPath parameter. Feed it the text and
+// settings data read by cmdlets that do, without evaluating either path.
+const psScriptAnalyzerCommand = "$ErrorActionPreference = 'Stop'; Invoke-ScriptAnalyzer -ScriptDefinition (Get-Content -Raw -LiteralPath $env:NITPICK_PSSA_TARGET) -Settings (Import-PowerShellDataFile -LiteralPath $env:NITPICK_PSSA_SETTINGS) | Select-Object RuleName,Severity,Line,Message | ConvertTo-Json -AsArray -Depth 2"
 
 func psScriptAnalyzerSpec() toolSpec {
 	return toolSpec{
 		name: "psscriptanalyzer", auto: true, binary: "pwsh", languages: "PowerShell",
 		exts:      []string{".ps1", ".psm1", ".psd1"},
-		isolation: noConfig,
+		isolation: isolatedByShipped,
+		shipped:   "PSScriptAnalyzerSettings.psd1",
 		perFile:   true,
-		args: func(inv invocation) []string {
-			return []string{"-NoProfile", "-NonInteractive", "-Command",
-				"Invoke-ScriptAnalyzer -Path '" + strings.ReplaceAll(inv.abs()[0], "'", "''") + "' | Select-Object RuleName,Severity,Line,Message | ConvertTo-Json -AsArray -Depth 2"}
+		env: func(inv invocation) map[string]string {
+			return map[string]string{"NITPICK_PSSA_TARGET": inv.abs()[0], "NITPICK_PSSA_SETTINGS": inv.config}
+		},
+		args: func(invocation) []string {
+			return []string{"-NoProfile", "-NonInteractive", "-Command", psScriptAnalyzerCommand}
 		},
 		parse: func(inv invocation, report []byte, exit int) ([]Finding, error) {
+			if err := checkExit("psscriptanalyzer", exit); err != nil {
+				return nil, err
+			}
 			if strings.TrimSpace(string(report)) == "" {
 				return nil, nil
 			}

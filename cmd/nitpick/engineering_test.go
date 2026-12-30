@@ -11,13 +11,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/practices"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/standards"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/practices"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/standards"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 func TestEngineeringProfileDoesNotPassWhenRequiredModelsAreDisabled(t *testing.T) {
@@ -217,7 +217,7 @@ func TestSharedModelEvidencePreservesRoutesAndStandingFindings(t *testing.T) {
 	if got.State != practices.Completed || len(got.Examined) != 1 || len(got.Findings) != 1 || got.Findings[0].Title != "standing defect" {
 		t.Fatalf("standing finding lost or analyzer mislabeled as model evidence: %+v", got)
 	}
-	if len(got.ModelRuns) != 1 || got.ModelRuns[0].Primary != "primary" || got.ModelRuns[0].Fallback != "fallback" || len(got.ModelRuns[0].Ensemble) != 1 {
+	if len(got.ModelRuns) != 1 || got.ModelRuns[0].Primary != "primary" || got.ModelRuns[0].Fallback != "fallback" || len(got.ModelRuns[0].Ensemble) != 1 || got.ModelRuns[0].Ensemble[0] != "second" {
 		t.Fatalf("actual routed model identity lost: %+v", got.ModelRuns)
 	}
 }
@@ -310,10 +310,16 @@ func TestActionsCannotReportIncompletePracticesAsClean(t *testing.T) {
 		t.Fatal("required incomplete assessment reported clean in Actions")
 	}
 	r.Practices.Checks[1].Required = false
+	if resultFor(r, config.SeverityNone) != resultError {
+		t.Fatal("optional practices erased failed triage and unread source")
+	}
+	r.Stages = nil
+	r.Incomplete = nil
 	if resultFor(r, config.SeverityNone) != resultClean {
 		t.Fatal("optional incomplete assessment blocked completed required evidence")
 	}
 	r.Practices = nil
+	r.Stages = []review.StageStatus{{Stage: "triage", Reason: "unavailable"}}
 	if resultFor(r, config.SeverityNone) != resultError {
 		t.Fatal("ordinary review lost its required-stage failure")
 	}
@@ -432,27 +438,43 @@ func TestReviewBoundaryApplicabilityKeepsMissingGoInputsIncomplete(t *testing.T)
 		name         string
 		file         *diff.File
 		inapplicable bool
+		reRead       bool
+		examined     bool
 	}{
-		{"empty diff", nil, false},
-		{"documentation", &diff.File{Path: "README.md"}, true},
-		{"configuration", &diff.File{Path: ".nitpick.yaml"}, true},
-		{"missing source", &diff.File{Path: "missing.go"}, false},
-		{"deleted source", &diff.File{Path: "api.go", Kind: diff.ChangeDeleted}, false},
-		{"renamed source", &diff.File{Path: "api.txt", OldPath: "api.go", Kind: diff.ChangeRenamed}, false},
-		{"module", &diff.File{Path: "go.mod"}, false},
-		{"workspace", &diff.File{Path: "go.work"}, false},
+		{"empty diff", nil, false, true, false},
+		{"documentation", &diff.File{Path: "README.md"}, true, true, false},
+		// An incremental run that moved nothing re-reads no file, so Files is
+		// empty while the change is still the documentation edit.
+		{"documentation not re-read", &diff.File{Path: "README.md"}, true, false, false},
+		// A Go source the run did not re-read is read for this check anyway, so it is
+		// judged and not set aside as not applicable.
+		{"source not re-read", &diff.File{Path: "api.go"}, false, false, true},
+		// One the run cannot read is what this test is named for: the check is not set
+		// aside as not applicable, and nothing is examined.
+		{"source not re-read and unreadable", &diff.File{Path: "missing.go"}, false, false, false},
+		{"configuration", &diff.File{Path: ".nitpick.yaml"}, true, true, false},
+		{"missing source", &diff.File{Path: "missing.go"}, false, true, false},
+		{"deleted source", &diff.File{Path: "api.go", Kind: diff.ChangeDeleted}, false, true, false},
+		{"renamed source", &diff.File{Path: "api.txt", OldPath: "api.go", Kind: diff.ChangeRenamed}, false, true, false},
+		{"module", &diff.File{Path: "go.mod"}, false, true, false},
+		{"workspace", &diff.File{Path: "go.work"}, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			report := &review.Report{Head: "HEAD", Plan: &bundle.Plan{}}
 			if tc.file != nil {
-				report.Files = diff.Files{tc.file}
+				// The engine sets both: Change before incremental narrowing,
+				// Files after. The boundary check reads Change.
+				report.Change = diff.Files{tc.file}
+				if tc.reRead {
+					report.Files = report.Change
+				}
 			}
 			result := assessReviewPractices(t.Context(), root, cfg, vcs.Ref{Base: "main"}, nil, report, vcs.NewLocal(root, nil))
 			for _, check := range result.Checks {
 				if check.ID != "design-boundaries" {
 					continue
 				}
-				if (check.State == practices.NotApplicable) != tc.inapplicable || len(check.Examined) != 0 {
+				if (check.State == practices.NotApplicable) != tc.inapplicable || (len(check.Examined) != 0) != tc.examined {
 					t.Fatalf("incorrect boundary applicability: %+v", check)
 				}
 				return
@@ -671,6 +693,9 @@ func TestSlopFindingOnRelatedContextFileHasExaminedEvidence(t *testing.T) {
 	if problems := slopReport.Problems(); len(problems) != 0 {
 		t.Fatalf("a slop finding on a related, unplanned file was rejected as unexamined: %v", problems)
 	}
+	if len(checks[0].Findings) != 1 || checks[0].Findings[0].Target.ID != "helper.go" {
+		t.Fatalf("the related-file slop finding was dropped, so an empty problem list proves nothing: %+v", checks[0].Findings)
+	}
 }
 
 func TestFocusedDesignCompletionDoesNotInventWholeFileSlopCoverage(t *testing.T) {
@@ -822,5 +847,52 @@ func TestSlopFindingsRetainOnlyAssessedSupportingSourceEvidence(t *testing.T) {
 				t.Fatalf("problems=%v, valid=%v", problems, scenario.valid)
 			}
 		})
+	}
+}
+
+// Tasks that review.max_design_tasks left out are not planned, so a review that cut
+// them finishes its design check over the tasks it ran and says what it left. A
+// review that lost a task it chose to run is still partial.
+func TestADesignCheckThatCutTasksByRankCompletesAndSaysSo(t *testing.T) {
+	source := practices.Target{Kind: practices.FileTarget, ID: "kept.go"}
+	kept := practices.DesignTask{ID: "kept", Source: source, Sources: []practices.Target{source}, SourceDigest: strings.Repeat("a", 64), Purpose: "kept declaration"}
+	deferred := practices.DeferredTask{ID: "left", Source: practices.Target{Kind: practices.FileTarget, ID: "left.go"}, Rank: 2, Of: 2}
+	limit := "review.max_design_tasks=1: 1 of 2 design tasks were not run, lowest ranked last: left"
+	entry := bundle.Entry{File: &diff.File{Path: source.ID}, Content: "package fixture\n"}
+	build := func(assessed []string) *review.Report {
+		return &review.Report{
+			DesignExecution: &review.DesignExecution{DesignPacking: practices.DesignPacking{Design: practices.DesignPlan{
+				Tasks: []practices.DesignTask{kept}, Deferred: []practices.DeferredTask{deferred}, Limitations: []string{limit}}}},
+			Plan:                &bundle.Plan{Batches: []bundle.Batch{{DesignTask: "kept", Entries: []bundle.Entry{entry}}}},
+			AssessedDesignTasks: assessed,
+		}
+	}
+
+	check := practices.Check{ID: "design"}
+	applyPackageCoverage(&check, build([]string{"kept"}))
+	if check.State != practices.Completed || len(check.Planned) != 1 || len(check.Omitted) != 0 {
+		t.Fatalf("a review that cut by rank and ran what it kept is not complete: %+v", check)
+	}
+	if text := (practices.Report{Profile: "engineering", Checks: []practices.Check{check}}).Text(); !strings.Contains(text, "Scope limit: "+limit) {
+		t.Errorf("the summary does not say tasks were left out:\n%s", text)
+	}
+
+	// The exit follows from the report: a required check that finished over its scope
+	// leaves no problem, which is what makes the run exit 0 and not 2.
+	check.Version, check.Instrument, check.Required = "1", practices.Model, true
+	done := practices.Report{SchemaVersion: practices.SchemaVersion, Profile: "engineering", Revision: "r", PolicySource: "p", PolicyDigest: "d", Checks: []practices.Check{check}}
+	if problems := done.Problems(); len(problems) != 0 || done.ExitCode() != 0 {
+		t.Errorf("a review that cut by rank exits %d with problems %v, want 0 and none", done.ExitCode(), problems)
+	}
+
+	lost := practices.Check{ID: "design"}
+	applyPackageCoverage(&lost, build(nil))
+	if lost.State != practices.Partial {
+		t.Errorf("a kept task that did not run left the check %q, want partial", lost.State)
+	}
+	lost.Version, lost.Instrument, lost.Required = "1", practices.Model, true
+	failed := practices.Report{SchemaVersion: practices.SchemaVersion, Profile: "engineering", Revision: "r", PolicySource: "p", PolicyDigest: "d", Checks: []practices.Check{lost}}
+	if failed.ExitCode() != 2 {
+		t.Errorf("a required check that lost a kept task exits %d, want 2", failed.ExitCode())
 	}
 }

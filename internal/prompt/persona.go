@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // LayerPersona is the layer name for voice and scope instructions.
@@ -28,6 +28,26 @@ func Persona(p config.Persona) string {
 	// what the model was asked to look for.
 	b.WriteString(nitpickScope(config.GenerationLevel))
 	b.WriteString("\n")
+	b.WriteString(voice(p))
+
+	if custom := strings.TrimSpace(p.Custom); custom != "" {
+		b.WriteString("\nAdditional house style, which overrides the wording guidance above ")
+		b.WriteString("but never the reporting bar:\n\n")
+		b.WriteString(custom)
+		b.WriteString("\n")
+	}
+
+	return b.String()
+}
+
+// VoiceOnly renders the wording axes and custom house style without the general
+// reviewer's defect-category scope. Specialized passes such as the deep-review
+// security agent define their own scope and would otherwise inherit general
+// instructions to report maintainability or missing-test issues.
+func VoiceOnly(p config.Persona) string {
+	var b strings.Builder
+
+	b.WriteString("## Voice\n")
 	b.WriteString(voice(p))
 
 	if custom := strings.TrimSpace(p.Custom); custom != "" {

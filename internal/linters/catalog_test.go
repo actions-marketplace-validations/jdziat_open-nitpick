@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // specByName finds a catalog entry.
@@ -203,7 +203,7 @@ func TestShippedConfigIsWrittenOutsideTheRepository(t *testing.T) {
 	if lines[len(lines)-1] != "Dockerfile" || slices.Contains(lines, "main.go") {
 		t.Errorf("targets = %v; only the Dockerfile is hadolint's", lines)
 	}
-	if tool.State() != "isolated: open-nitpick's own analyzer config" {
+	if tool.State() != "isolated: nitpick's own analyzer config" {
 		t.Errorf("state = %q", tool.State())
 	}
 }
@@ -217,6 +217,45 @@ func TestReportOnStderrIsRead(t *testing.T) {
 	}
 	if len(findings) != 1 || findings[0].Line != 12 || findings[0].Severity != config.SeverityError || findings[0].Rule != "nullPointer" {
 		t.Errorf("findings = %+v", findings)
+	}
+}
+
+func TestCppcheckOmitsDoubleDashAndGuardsLeadingDashPaths(t *testing.T) {
+	argv := stubTool(t, "cppcheck", "src/a.c\t12\terror\tnullPointer\tNull pointer dereference: p", true, 0)
+	tool := &catalogTool{spec: ptr(specByName(t, "cppcheck"))}
+	if _, err := tool.Run(context.Background(), t.TempDir(), []string{"src/a.c"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	raw, err := os.ReadFile(argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if slices.Contains(got, "--") {
+		t.Fatalf("cppcheck argv = %v; must not pass \"--\" (rejected by cppcheck 2.13)", got)
+	}
+	if got[len(got)-1] != "src/a.c" {
+		t.Errorf("cppcheck trailing target = %q, want src/a.c", got[len(got)-1])
+	}
+
+	direct := specByName(t, "cppcheck").args(invocation{files: []string{"-weird.c", "src/b.hpp"}})
+	if slices.Contains(direct, "--") {
+		t.Fatalf("direct cppcheck args = %v; must not contain \"--\"", direct)
+	}
+	if direct[len(direct)-2] != "./-weird.c" || direct[len(direct)-1] != "src/b.hpp" {
+		t.Errorf("direct cppcheck targets = %v, want [./-weird.c src/b.hpp]", direct[len(direct)-2:])
+	}
+}
+
+func TestReportOnStderrSurfacesStdoutWhenToolFails(t *testing.T) {
+	stubTool(t, "cppcheck", `cppcheck: error: unrecognized command line option: "--".`, false, 1)
+	tool := &catalogTool{spec: ptr(specByName(t, "cppcheck"))}
+	_, err := tool.Run(context.Background(), t.TempDir(), []string{"src/a.c"})
+	if err == nil {
+		t.Fatal("expected error when cppcheck exits 1")
+	}
+	if !strings.Contains(err.Error(), "unrecognized command line option") {
+		t.Errorf("error = %q, want stdout diagnostic preserved", err.Error())
 	}
 }
 
@@ -447,10 +486,17 @@ func TestAutoDetectedToolsSkipWhenAbsentAndRunWhenPresent(t *testing.T) {
 	if _, err := set.Run(context.Background(), files); err != nil {
 		t.Fatal(err)
 	}
+	found := false
 	for _, s := range set.Statuses() {
-		if s.Linter == "shellcheck" && s.Outcome != "ran" {
-			t.Errorf("installed auto-detected shellcheck: %+v", s)
+		if s.Linter == "shellcheck" {
+			found = true
+			if s.Outcome != "ran" {
+				t.Errorf("installed auto-detected shellcheck: %+v", s)
+			}
 		}
+	}
+	if !found {
+		t.Fatal("installed auto-detected shellcheck missing from analyzer roster")
 	}
 }
 

@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
 )
 
 // Verdict is triage's decision about one numbered finding.
@@ -64,10 +64,19 @@ const anchorTolerance = 10
 // applyVerdict edits a finding without replacing its reviewer provenance.
 func (e *Engine) applyVerdict(f *Finding, v Verdict) {
 	moved := false
-	if strings.TrimSpace(v.Severity) != "" && !strings.EqualFold(v.Severity, f.Severity) {
-		moved = true
-		f.Severity = v.Severity
-		e.recordSeverity(f)
+	if raw := strings.TrimSpace(v.Severity); raw != "" {
+		if norm, ok := config.Severity(raw).Normalize(); ok && norm.IsFinding() {
+			if !strings.EqualFold(string(norm), f.Severity) {
+				moved = true
+				f.Severity = string(norm)
+				if !f.FromAnalyzer {
+					e.recordSeverity(f)
+				}
+			}
+		} else {
+			e.log().Debug("ignoring unrecognized severity from triage",
+				"path", f.Path, "triage", raw, "review", f.Severity)
+		}
 	}
 
 	// Reclassifying a security defect as style could remove it under policy filters.
@@ -88,6 +97,7 @@ func (e *Engine) applyVerdict(f *Finding, v Verdict) {
 
 	// Moving a suggestion would attach its patch to different code. Preserve
 	// the original location when policy requires keeping the reviewer's claim.
+	reviewerLine := f.Line
 	if e.Config != nil && e.Config.Review.TriageNoNewClaims && f.Suggestion != "" && v.Line > 0 && v.Line != f.Line {
 		e.log().Debug("keeping the reviewer's line under the no-new-claims contract",
 			"path", f.Path, "line", f.Line, "triage", v.Line)
@@ -106,8 +116,10 @@ func (e *Engine) applyVerdict(f *Finding, v Verdict) {
 		f.Rationale = v.Rationale
 	}
 	// Suggestion text keeps its leading whitespace (it is part of the patch).
-	// Skip when the anchor moved: moveAnchor already cleared Suggestion.
-	if strings.TrimSpace(v.Suggestion) != "" && v.Line == f.Line {
+	// Skip when the anchor moved: the replacement was written for the line
+	// triage saw, and moveAnchor has already made f.Line equal to it, so the
+	// comparison has to be against the line the reviewer anchored.
+	if strings.TrimSpace(v.Suggestion) != "" && (v.Line == 0 || v.Line == reviewerLine) {
 		f.Suggestion = v.Suggestion
 		// A replacement written for the anchored line alone must not inherit
 		// a wider range the reviewer's own suggestion covered: a shorter
@@ -126,6 +138,11 @@ func absorb(survivor *Finding, merged Finding) {
 		} else if survivor.TaskContext.ID != merged.TaskContext.ID || survivor.TaskContext.Text != merged.TaskContext.Text {
 			combined := &TaskContext{ID: survivor.TaskContext.ID + "+" + merged.TaskContext.ID, Text: survivor.TaskContext.Text + "\n\n" + merged.TaskContext.Text, Lines: map[string]int{}, Spans: map[string][]bundle.SourceSpan{}}
 			for _, scope := range []*TaskContext{survivor.TaskContext, merged.TaskContext} {
+				for _, section := range scope.Sections {
+					if !slices.Contains(combined.Sections, section) {
+						combined.Sections = append(combined.Sections, section)
+					}
+				}
 				for name, spans := range scope.Spans {
 					combined.Spans[name] = append(combined.Spans[name], spans...)
 				}
@@ -159,6 +176,21 @@ func absorb(survivor *Finding, merged Finding) {
 	}
 
 	survivor.FromAnalyzer = survivor.FromAnalyzer || merged.FromAnalyzer
+	survivor.deepAgents = union(survivor.deepAgents, merged.deepAgents)
+	if merged.Confidence != nil && (survivor.Confidence == nil || *merged.Confidence > *survivor.Confidence) {
+		c := *merged.Confidence
+		survivor.Confidence = &c
+	}
+	if survivor.Citation == "" && merged.Citation != "" {
+		survivor.Citation = merged.Citation
+	}
+	// The forge applies a patch at the comment's own line, so one written for
+	// another line or file would overwrite code it was never about.
+	if survivor.Suggestion == "" && merged.Suggestion != "" &&
+		survivor.Path == merged.Path && survivor.Line == merged.Line {
+		survivor.Suggestion = merged.Suggestion
+		survivor.FixEndLine = merged.FixEndLine
+	}
 }
 
 // union appends what b adds to a, keeping a's order.
@@ -233,7 +265,8 @@ func acknowledgementDecisions(findings []Finding, result TriageResult, judged ma
 		if f.FromAnalyzer || f.Sev() != config.SeverityNit || strings.TrimSpace(f.Suggestion) != "" {
 			continue
 		}
-		if strings.TrimSpace(a.Reason) == "" || strings.TrimSpace(a.Quote) == "" || a.Quote != f.Rationale {
+		if strings.TrimSpace(a.Reason) == "" || strings.TrimSpace(a.Quote) == "" ||
+			(a.Quote != f.Rationale && a.Quote != defang(oneLineTitle(f.Rationale))) {
 			continue
 		}
 		accepted[a.Number] = a

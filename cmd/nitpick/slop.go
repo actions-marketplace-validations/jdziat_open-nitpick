@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,11 +13,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/fullreview"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/slop"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/fullreview"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/slop"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // runSlop scores a tree for AI slop and says how to fix it. Two instruments:
@@ -41,6 +42,7 @@ func runSlop(ctx context.Context, args []string) error {
 	fs.BoolVar(&asJSON, "json", false, "print the result as JSON")
 	fs.IntVar(&failOver, "fail-over", -1, "exit 1 when the tells per thousand lines exceed this (default: never)")
 	fs.BoolVar(&f.noLinters, "no-linters", false, "skip analyzers in the model's pass")
+	f.insights.register(fs)
 	fs.BoolVar(&f.verbose, "v", false, "verbose logging")
 	fs.StringVar(&f.logFormat, "log-format", "text", "log format: text or json")
 	fs.Usage = func() {
@@ -49,6 +51,14 @@ func runSlop(ctx context.Context, args []string) error {
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if noModel && (f.insights.url != "" || f.insights.repo != "" || f.insights.oidcAudience != "") {
+		return errors.New("slop rejects -insights flags with -no-model: the tells-only pass reads no credentials and does not report to a server")
+	}
+	if !noModel {
+		if err := f.insights.check(); err != nil {
+			return err
+		}
 	}
 	log := newLogger(f.verbose, f.logFormat)
 
@@ -64,6 +74,9 @@ func runSlop(ctx context.Context, args []string) error {
 		}
 	} else {
 		fmt.Print(result.Text())
+	}
+	if result.ModelRan && !result.Complete {
+		return errIncomplete
 	}
 	if failOver >= 0 && result.TellsPerKLOC > float64(failOver) {
 		return errFindings
@@ -85,7 +98,9 @@ type SlopResult struct {
 	Hidden           []Finding `json:"hidden,omitempty" jsonschema:"findings outside the slop class the same review made"`
 	ModelSlopPerKLOC float64   `json:"model_slop_per_kloc,omitempty" jsonschema:"weighted by severity, per thousand lines reviewed"`
 	ModelRan         bool      `json:"model_ran"`
+	Complete         bool      `json:"complete"`
 	Unreviewed       []string  `json:"unreviewed,omitempty"`
+	Unbudgeted       []string  `json:"unbudgeted,omitempty"`
 	FailedStages     []string  `json:"failed_stages,omitempty" jsonschema:"required stages that did not complete; the files were still read"`
 	Skipped          []string  `json:"skipped,omitempty"`
 	Recommendations  []string  `json:"recommendations"`
@@ -100,15 +115,24 @@ func slopScore(ctx context.Context, f *reviewFlags, paths []string, budget int, 
 	}
 	cfg, err := loadConfig(repo, f.configPath)
 	if err != nil {
-		return nil, err
+		var unresolved *config.UnresolvedModelError
+		if noModel && errors.As(err, &unresolved) {
+			cfg = unresolved.Config
+			if cfg == nil {
+				cfg = config.Defaults()
+			}
+		} else {
+			return nil, err
+		}
 	}
-	out := &SlopResult{}
+	out := &SlopResult{Complete: true}
 
 	var tree *vcs.Tree
 	var report *review.Report
 	if noModel {
 		tree = vcs.NewTree(vcs.NewLocal(repo, io.Discard), paths)
 		tree.MaxBytes = cfg.Review.MaxFileBytes
+		tree.Ignore = cfg.Ignored
 		if _, err := tree.Diff(ctx, vcs.Ref{Head: vcs.Worktree}); err != nil {
 			return nil, err
 		}
@@ -142,6 +166,7 @@ func slopScore(ctx context.Context, f *reviewFlags, paths []string, budget int, 
 	for _, s := range tree.Skipped {
 		out.Skipped = append(out.Skipped, s.Path+": "+s.Reason)
 	}
+	out.Unbudgeted = append(out.Unbudgeted, tree.Unbudgeted...)
 
 	if report != nil {
 		out.ModelRan = true
@@ -156,10 +181,14 @@ func slopScore(ctx context.Context, f *reviewFlags, paths []string, budget int, 
 		card := fullreview.Score(report, tree)
 		out.ModelSlopPerKLOC = card.Total.PerKLOC(card.Total.SlopWeighted)
 		out.Unreviewed = card.Unreviewed
-		if card.Incomplete() {
+		out.Complete = report.PipelineComplete() && !card.Incomplete()
+		if !out.Complete || len(out.Unbudgeted) > 0 {
 			var parts []string
 			if len(card.Unreviewed) > 0 {
 				parts = append(parts, fmt.Sprintf("%d file(s) whose batch failed are in no denominator", len(card.Unreviewed)))
+			}
+			if len(out.Unbudgeted) > 0 {
+				parts = append(parts, fmt.Sprintf("%d file(s) left out by -budget", len(out.Unbudgeted)))
 			}
 			for _, a := range card.AnalyzersFailed {
 				parts = append(parts, "analyzer did not run: "+a)
@@ -168,7 +197,9 @@ func slopScore(ctx context.Context, f *reviewFlags, paths []string, budget int, 
 				parts = append(parts, "stage did not complete: "+st)
 			}
 			out.FailedStages = card.StagesFailed
-			out.ScoreNote = "INCOMPLETE: " + strings.Join(parts, "; ")
+			if len(parts) > 0 {
+				out.ScoreNote = "INCOMPLETE: " + strings.Join(parts, "; ")
+			}
 		}
 	}
 	out.Recommendations = recommendations(out)
@@ -259,6 +290,9 @@ func (r *SlopResult) Text() string {
 		}
 	} else {
 		b.WriteString("\nModel pass not run (-no-model); the twelve slop rules need it.\n")
+	}
+	if len(r.Unbudgeted) > 0 {
+		fmt.Fprintf(&b, "\nNot scanned, -budget ran out first (%d file(s)): %s\n", len(r.Unbudgeted), strings.Join(r.Unbudgeted, ", "))
 	}
 	if len(r.Skipped) > 0 {
 		fmt.Fprintf(&b, "\nLeft out (%d): %s\n", len(r.Skipped), strings.Join(r.Skipped, "; "))

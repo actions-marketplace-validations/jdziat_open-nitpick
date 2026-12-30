@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // incrementalProvider is a stubProvider that remembers an earlier run.
@@ -89,6 +89,11 @@ func TestAlreadyReportedMatchesByFingerprintOrPlace(t *testing.T) {
 	if alreadyReported(far, prior) {
 		t.Error("the same class twenty lines away is a different finding")
 	}
+	otherClass := reworded
+	otherClass.Class = "resource"
+	if alreadyReported(otherClass, prior) {
+		t.Error("a different class at the same place is a different finding")
+	}
 	if alreadyReported(f, nil) {
 		t.Error("nothing is already reported when nothing is known")
 	}
@@ -113,7 +118,7 @@ func TestStandingFindingsAreRecheckedWithoutDuplicateComments(t *testing.T) {
 		prior: &vcs.PriorReview{Head: "old", Comments: []vcs.PriorComment{
 			{Path: "app.go", Line: 4, Fingerprint: Fingerprint(appFinding), Class: "correctness"},
 		}},
-		changed: []string{"app.go"},
+		changed: []string{"other.go"},
 		ok:      true,
 	}
 
@@ -125,11 +130,11 @@ func TestStandingFindingsAreRecheckedWithoutDuplicateComments(t *testing.T) {
 	if report.Incremental == nil {
 		t.Fatal("expected an incremental note")
 	}
-	if got := strings.Join(report.Incremental.Reviewed, ","); got != "app.go" {
-		t.Errorf("reviewed = %q, want only the changed file that also carries the standing comment", got)
+	if got := strings.Join(report.Incremental.Reviewed, ","); got != "app.go,other.go" {
+		t.Errorf("reviewed = %q, want changed file and separately widened standing file", got)
 	}
-	if got := strings.Join(report.Incremental.Unchanged, ","); got != "other.go" {
-		t.Errorf("unread files = %v, want other.go left out: it neither changed nor carries a standing comment", got)
+	if got := strings.Join(report.Incremental.Unchanged, ","); got != "" {
+		t.Errorf("unread files = %v, want none: changed and standing files were read", got)
 	}
 	if !report.Incremental.Recheck {
 		t.Error("expected Recheck: a standing comment widened the scope")
@@ -145,7 +150,7 @@ func TestStandingFindingsAreRecheckedWithoutDuplicateComments(t *testing.T) {
 		t.Errorf("published head = %q", provider.published.Head)
 	}
 	if !strings.Contains(provider.published.Summary, "already posted") ||
-		!strings.Contains(provider.published.Summary, "or still carrying findings from it") {
+		!strings.Contains(provider.published.Summary, "because findings from the review") {
 		t.Errorf("summary does not disclose the incremental review:\n%s", provider.published.Summary)
 	}
 	if len(provider.published.Comments) != 0 {
@@ -525,7 +530,7 @@ func TestIncrementalRunResolvesSupersededComments(t *testing.T) {
 	if len(report.Superseded) != 3 || !strings.Contains(provider.reply, "did not recur") || !strings.Contains(provider.reply, "old") {
 		t.Errorf("superseded = %+v, reply = %q", report.Superseded, provider.reply)
 	}
-	if !strings.Contains(Render(report, report.Files, newEngine(t, model, provider, nil).Config).Summary, "3 earlier comment thread(s) were resolved") {
+	if !strings.Contains(Render(report, report.Files, newEngine(t, model, provider, nil).Config).Summary, "Resolved 3 earlier threads") {
 		t.Error("the notice does not say the threads were resolved")
 	}
 
@@ -537,5 +542,109 @@ func TestIncrementalRunResolvesSupersededComments(t *testing.T) {
 	}
 	if len(provider.resolved) != 0 {
 		t.Errorf("resolved with the switch off: %v", provider.resolved)
+	}
+}
+
+// A push that moves no file narrows the re-read set to zero, and Files with it.
+// Report.Change keeps the pull request's whole diff, because a check that asks
+// what the change touches reads an empty Files as "touches nothing" and
+// cannot tell a change with no Go from one that was only not re-read.
+func TestNarrowingToNothingKeepsTheWholeChangeOnTheReport(t *testing.T) {
+	model := &scriptedLLM{fallback: mustJSON(t, Result{})}
+	provider := &incrementalProvider{
+		stubProvider: stubProvider{diff: incrementalDiff},
+		head:         "new",
+		prior:        &vcs.PriorReview{Head: "old"},
+		ok:           true,
+	}
+
+	report, err := newEngine(t, model, provider, nil).Review(context.Background(), vcs.Ref{})
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+
+	if report.Incremental == nil || len(report.Incremental.Reviewed) != 0 {
+		t.Fatalf("incremental = %+v, want a run that re-read no file", report.Incremental)
+	}
+	if len(report.Files) != 0 {
+		t.Fatalf("files = %v, want none: narrowing left nothing to read", report.Files.Paths())
+	}
+	if got := strings.Join(report.Change.Paths(), ","); got != "app.go,other.go" {
+		t.Errorf("change = %q, want the whole diff", got)
+	}
+}
+
+// A suggestion the model wrote without the indentation of the line it replaces is applied
+// literally by the forge's one-click button, which leaves the file at column 0. The
+// published block has to carry the indentation.
+func TestASuggestionWithoutTheReplacedLinesIndentationIsPublishedWithIt(t *testing.T) {
+	// Line 4 of the stub diff is indented with a tab (see engineDiff).
+	bare := Finding{Path: "app.go", Line: 4, Severity: "error", Class: "correctness", Title: "Check the error",
+		Suggestion: "resp, err := http.Get(\"http://x\")\nif err != nil {\n\treturn err\n}", FixEndLine: 5}
+	model := &scriptedLLM{byPrompt: map[string]string{
+		"triaging findings":            mustJSON(t, TriageResult{Summary: "s", Verdicts: verdictsFor([]Finding{bare})}),
+		"Review the following changes": mustJSON(t, Result{Findings: []Finding{bare}}),
+	}}
+	provider := &stubProvider{diff: engineDiff}
+	if _, err := newEngine(t, model, provider, func(c *config.Config) { c.Review.MinSeverity = config.SeverityNit }).Review(context.Background(), vcs.Ref{}); err != nil {
+		t.Fatal(err)
+	}
+	var body string
+	for _, c := range provider.published.Comments {
+		if strings.Contains(c.Body, "Check the error") {
+			body = c.Body
+		}
+	}
+	want := "```suggestion\n\tresp, err := http.Get(\"http://x\")\n\tif err != nil {\n\t\treturn err\n\t}\n```"
+	if !strings.Contains(body, want) {
+		t.Errorf("the published suggestion lost the indentation of the lines it replaces:\n%s", body)
+	}
+}
+
+func publishedBodyFor(t *testing.T, title string, f Finding) string {
+	t.Helper()
+	return publishedBodyForDiff(t, title, f, engineDiff)
+}
+
+func publishedBodyForDiff(t *testing.T, title string, f Finding, patch string) string {
+	t.Helper()
+	model := &scriptedLLM{byPrompt: map[string]string{
+		"triaging findings":            mustJSON(t, TriageResult{Summary: "s", Verdicts: verdictsFor([]Finding{f})}),
+		"Review the following changes": mustJSON(t, Result{Findings: []Finding{f}}),
+	}}
+	provider := &stubProvider{diff: patch}
+	if _, err := newEngine(t, model, provider, func(c *config.Config) { c.Review.MinSeverity = config.SeverityNit }).Review(context.Background(), vcs.Ref{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range provider.published.Comments {
+		if strings.Contains(c.Body, title) {
+			return c.Body
+		}
+	}
+	t.Fatalf("no comment titled %q was published", title)
+	return ""
+}
+
+func TestASingleLineSuggestionWithoutIndentationIsPublishedWithTheLinesIndentation(t *testing.T) {
+	// Line 7 of the stub diff is "\treturn nil".
+	body := publishedBodyFor(t, "Return the error", Finding{Path: "app.go", Line: 7, Severity: "error", Class: "correctness",
+		Title: "Return the error", Suggestion: "return err"})
+	if !strings.Contains(body, "```suggestion\n\treturn err\n```") {
+		t.Errorf("a one-line suggestion lost the line's tab:\n%s", body)
+	}
+}
+
+func TestASuggestionThatKeptItsOwnIndentationOrReplacesLinesTheDiffDoesNotShowIsPublishedAsWritten(t *testing.T) {
+	// Not Go, so nothing says eight spaces are wrong: the indentation the model wrote stays.
+	kept := publishedBodyForDiff(t, "Kept its own", Finding{Path: "app.txt", Line: 7, Severity: "error", Class: "correctness",
+		Title: "Kept its own", Suggestion: "        return err"}, strings.ReplaceAll(engineDiff, "app.go", "app.txt"))
+	if !strings.Contains(kept, "```suggestion\n        return err\n```") {
+		t.Errorf("a suggestion that had its own indentation was rewritten:\n%s", kept)
+	}
+	// Lines 7 to 20 leave the hunk, so the indentation is not known and nothing is guessed.
+	outside := publishedBodyFor(t, "Leaves the hunk", Finding{Path: "app.go", Line: 7, FixEndLine: 20, Severity: "error", Class: "correctness",
+		Title: "Leaves the hunk", Suggestion: "return err"})
+	if strings.Contains(outside, "\treturn err") {
+		t.Errorf("indentation was guessed for lines the diff does not show:\n%s", outside)
 	}
 }

@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/standards"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/standards"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -82,7 +82,7 @@ func runStandards(ctx context.Context, args []string) error {
 		}
 	}
 
-	cfg, err := loadStandardsConfig(repo, configPath)
+	cfg, err := loadStandardsConfigAtBase(ctx, repo, configPath, base)
 	if err != nil {
 		return err
 	}
@@ -202,25 +202,15 @@ func readAtBase(ctx context.Context, r standards.TreeReader, base string) ([]sta
 	return out, nil
 }
 
-// loadStandardsConfig reads the standards block, and only that block.
-//
-// The full loader validates models, providers and every other key, and this
-// command reads none of them. Refusing to count a repository's conventions
-// because its model configuration names a provider that is not a router would
-// make "no model is called and no credentials are read" false in the way that
-// matters, which is whether the command runs at all.
-//
-// The repository's own file, not the user-level one. A convention belongs to a
-// codebase rather than to whoever is looking at it, and a floor set in a home
-// directory would silently change what a shared report says.
 func loadStandardsConfig(repo, configPath string) (config.Standards, error) {
+	return loadStandardsConfigAtBase(context.Background(), repo, configPath, "")
+}
+
+func loadStandardsConfigAtBase(ctx context.Context, repo, configPath, base string) (config.Standards, error) {
 	if configPath == "" {
 		configPath = filepath.Join(repo, config.FileName)
 	}
-	raw, err := os.ReadFile(configPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return config.Standards{}, nil
-	}
+	raw, err := readStandardsConfig(ctx, repo, configPath, base)
 	if err != nil {
 		return config.Standards{}, fmt.Errorf("read %s: %w", configPath, err)
 	}
@@ -235,6 +225,35 @@ func loadStandardsConfig(repo, configPath string) (config.Standards, error) {
 		return config.Standards{}, fmt.Errorf("invalid standards block in %s: %w", configPath, errs)
 	}
 	return file.Standards, nil
+}
+
+func readStandardsConfig(ctx context.Context, repo, configPath, base string) ([]byte, error) {
+	if base != "" {
+		root, err := filepath.Abs(repo)
+		if err != nil {
+			return nil, err
+		}
+		path, err := filepath.Abs(configPath)
+		if err != nil {
+			return nil, err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil, err
+		}
+		if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			raw, err := vcs.NewLocal(repo, nil).PolicyFile(ctx, base, filepath.ToSlash(rel))
+			if errors.Is(err, vcs.ErrNotFound) {
+				return nil, nil
+			}
+			return raw, err
+		}
+	}
+	raw, err := os.ReadFile(configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return raw, err
 }
 
 // checkDisabled refuses a disabled entry that names no probe.
@@ -283,13 +302,14 @@ func writeAgents(path string, rep standards.Report) error {
 
 // skipStandardsDir names directories a measurement should not walk.
 //
-// testdata is the one worth arguing: Go's convention is that it holds code
+// ui_dist is the UI build the server embeds: minified output, not code anyone
+// wrote. testdata is the one worth arguing: Go's convention is that it holds code
 // written to be wrong. The review engine keeps its own copy, since internal
 // packages do not import cmd, and the two are pinned together by
 // TestTheCommandAndTheReviewerSkipTheSameDirectories.
 func skipStandardsDir(name string) bool {
 	switch name {
-	case "website", "dist", "public", ".website", "testdata":
+	case "website", "dist", "ui_dist", "public", ".website", "testdata":
 		return true
 	}
 	return false

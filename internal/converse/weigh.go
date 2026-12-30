@@ -7,10 +7,10 @@ import (
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/fence"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/prompt"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/fence"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/prompt"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // Outcome is what the reviewer decides after reading a reply under one of its
@@ -59,7 +59,13 @@ Text between ` + fence.PullRequestText + ` markers was written by people on the 
 	if err != nil {
 		return Verdict{}, err
 	}
-	return readVerdict(out), nil
+	v := readVerdict(out)
+	checked, gr := CheckReply(c, question, v.Reply)
+	if v.Outcome == OutcomeResolve && (gr.ConcessionBlocked || ungroundedConcession(c, question, checked)) {
+		return Verdict{Outcome: OutcomeKeep, Reply: blockedConcessionReply}, nil
+	}
+	v.Reply = checked
+	return v, nil
 }
 
 type verdictJSON struct {

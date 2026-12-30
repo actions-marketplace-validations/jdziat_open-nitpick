@@ -11,10 +11,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/standards"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/standards"
 )
 
 // The analyzers, as a source of conformity observations.
@@ -134,6 +134,12 @@ func (s *StandardsSource) Observe(ctx context.Context, root string, files []stan
 func (s *StandardsSource) coverage(root string, set *Set, claims map[string][]string) standards.Coverage {
 	cov := standards.Coverage{Files: map[string]int{}}
 
+	uncovered := map[string]bool{}
+	for _, u := range set.Uncovered() {
+		uncovered[u.Linter+"\x00"+u.Path] = true
+	}
+	eslintDefault := s.cfg == nil || strings.TrimSpace(s.cfg.Linters.Configs["eslint"]) == ""
+
 	var quiet []string
 	for _, st := range set.Statuses() {
 		if len(claims[st.Linter]) == 0 {
@@ -147,6 +153,20 @@ func (s *StandardsSource) coverage(root string, set *Set, claims map[string][]st
 		for _, path := range claims[st.Linter] {
 			if _, done := cov.Files[path]; done {
 				continue
+			}
+			if uncovered[st.Linter+"\x00"+path] {
+				continue
+			}
+			if s.cfg != nil && st.Linter != "osv-scanner" && s.cfg.Ignored(path) {
+				continue
+			}
+			// The shipped eslint-conventions.mjs only matches JS/JSX files, so
+			// TS/TSX files must not enter the clean denominator without an operator config.
+			if st.Linter == "eslint" && eslintDefault {
+				ext := strings.ToLower(filepath.Ext(path))
+				if ext == ".ts" || ext == ".tsx" {
+					continue
+				}
 			}
 			n, err := countLines(filepath.Join(root, path))
 			if err != nil {
@@ -243,7 +263,7 @@ func countLines(path string) (int, error) {
 // languageConventionConfigs preserves explicit operator settings and supplies
 // portable convention rules without loading project plugins or configuration.
 func languageConventionConfigs(root string, cfg *config.Config) (func(), error) {
-	dir, err := os.MkdirTemp("", "open-nitpick-conventions-")
+	dir, err := os.MkdirTemp("", "nitpick-conventions-")
 	if err != nil {
 		return nil, err
 	}

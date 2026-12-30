@@ -163,6 +163,31 @@ func TestGitHubPullRequest(t *testing.T) {
 	}
 }
 
+// Each place an author can write a marker is read, and with no markers configured nothing is: the
+// second half is what makes an empty skip_markers list mean "never skip".
+func TestSkipRequestedReadsTheTitleTheBodyAndTheHeadMessageAndNothingWithoutMarkers(t *testing.T) {
+	marker := []string{"[skip review]"}
+	for name, pr := range map[string]*PullRequest{
+		"title":        {Title: "Fix typo [Skip Review]"},
+		"body":         {Body: "details\n[skip review]"},
+		"head message": {HeadMessage: "wip [skip review]"},
+	} {
+		if m, ok := SkipRequested(pr, marker); !ok || m != "[skip review]" {
+			t.Errorf("%s: SkipRequested = %q, %v, want the marker found", name, m, ok)
+		}
+	}
+
+	pr := &PullRequest{Title: "[skip review]", Body: "[skip review]", HeadMessage: "[skip review]"}
+	for name, markers := range map[string][]string{"nil": nil, "empty": {}, "blank entries": {"", "  "}} {
+		if m, ok := SkipRequested(pr, markers); ok {
+			t.Errorf("%s markers: skipped on %q, want no skip when nothing is configured", name, m)
+		}
+	}
+	if _, ok := SkipRequested(nil, marker); ok {
+		t.Error("a nil pull request was skipped")
+	}
+}
+
 func TestGitHubDiffRequestsDiffMediaType(t *testing.T) {
 	const body = "diff --git a/a.go b/a.go\n"
 
@@ -446,7 +471,7 @@ func TestGitHubConversationMethods(t *testing.T) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/pulls/7/comments") && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"id": 20, "body": "finding", "user": map[string]any{"login": "open-nitpick[bot]"}},
+				{"id": 20, "body": "finding", "user": map[string]any{"login": "nitpick[bot]"}},
 				{"id": 21, "in_reply_to_id": 20, "body": "why?", "user": map[string]any{"login": "carol"}},
 				{"id": 22, "body": "other thread", "user": map[string]any{"login": "dave"}},
 			})
@@ -741,5 +766,112 @@ func TestAbuseRetryGivesUpAfterThree(t *testing.T) {
 	}
 	if served != 3 {
 		t.Fatalf("served %d requests, want 3 attempts then give up", served)
+	}
+}
+
+type scriptedTripper struct {
+	bodies []string
+	status []int
+}
+
+func (s *scriptedTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	b, _ := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	s.bodies = append(s.bodies, string(b))
+	code := s.status[len(s.bodies)-1]
+	return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+}
+
+// The retry sends the request again, so it has to send the body again: the
+// first attempt drained it, and a 429 on a POST otherwise fails the publish.
+func TestTheAbuseRetryResendsTheRequestBody(t *testing.T) {
+	prev := timeSleep
+	timeSleep = func(time.Duration) {}
+	defer func() { timeSleep = prev }()
+
+	next := &scriptedTripper{status: []int{http.StatusTooManyRequests, http.StatusOK}}
+	req, err := http.NewRequest(http.MethodPost, "http://example.test/x", strings.NewReader(`{"body":"review"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&retryOnAbuse{next: next}).RoundTrip(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("RoundTrip = %v, %v", resp, err)
+	}
+	_ = resp.Body.Close()
+	if len(next.bodies) != 2 || next.bodies[1] != `{"body":"review"}` {
+		t.Errorf("bodies sent = %q, want the same payload twice", next.bodies)
+	}
+}
+
+type testInstallationBearer struct{}
+
+func (testInstallationBearer) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer installation-fixture")
+	return http.DefaultTransport.RoundTrip(clone)
+}
+
+func TestGitHubKeepsCredentialsOnAPIOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name, token string
+		transport   http.RoundTripper
+	}{
+		{name: "static", token: "static-fixture"},
+		{name: "installation", token: "installation-fixture", transport: testInstallationBearer{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "" {
+					t.Error("off-origin GitHub request carried Authorization")
+				}
+				_, _ = io.WriteString(w, `{"login":"redirected"}`)
+			}))
+			t.Cleanup(target.Close)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+tc.token {
+					t.Error("GitHub API did not receive its credential")
+				}
+				http.Redirect(w, r, target.URL, http.StatusFound)
+			}))
+			t.Cleanup(api.Close)
+			g, err := NewGitHub(GitHubOptions{BaseURL: api.URL, Token: tc.token, Installations: tc.transport})
+			if err != nil {
+				t.Fatal(err)
+			}
+			u, _, err := g.client.Users.Get(t.Context(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u.GetLogin() != "redirected" {
+				t.Fatalf("login = %q, want redirected", u.GetLogin())
+			}
+		})
+	}
+}
+
+func TestGitHubRefusesHTTPSRedirectDowngrade(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("GitHub followed an HTTPS to HTTP redirect")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(target.Close)
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	t.Cleanup(api.Close)
+	g, err := NewGitHub(GitHubOptions{BaseURL: api.URL, Token: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := g.client.Client()
+	client.Transport = api.Client().Transport
+	resp, err := client.Get(api.URL)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("HTTPS downgrade was not refused")
+	}
+	if !strings.Contains(err.Error(), "HTTPS to HTTP redirect refused") {
+		t.Fatalf("unexpected redirect error: %v", err)
 	}
 }

@@ -12,9 +12,10 @@ checkout will use, run `nitpick explain-config`.
 Find a key with site search or your browser's Find command. The page runs
 through its sections in alphabetical order:
 
-[instructions](#instructions), [linters](#linters), [models](#models),
-[persona](#persona), [practices](#practices), [review](#review),
-[security](#security), [standards](#standards) and [validation](#validation).
+[execution](#execution), [instructions](#instructions), [linters](#linters),
+[models](#models), [observability](#observability), [persona](#persona),
+[practices](#practices), [review](#review), [security](#security),
+[server](#server), [standards](#standards) and [validation](#validation).
 
 Regenerate with `nitpick config-reference -o docs/configuration-reference.md`,
 which `make docs` runs and CI checks. That check diffs this file against
@@ -44,6 +45,73 @@ Endpoint and credential keys (`base_url`, `api_key_env`, `extra`,
 withheld from a repository's own file unless `NITPICK_TRUST_CONFIG_ENDPOINTS=1`
 is set, for every role. So is `persona.custom`. See
 [Trust model](trust-model.md).
+
+## execution
+
+### `execution.checks[].kind`
+
+string, default `none`.
+Kind selects go_test or go_build.
+
+### `execution.checks[].package`
+
+string, default `none`.
+Package is one module-relative package, such as . or ./internal/example.
+
+### `execution.claims[].check_index`
+
+integer, default `0`.
+CheckIndex selects a go_build profile from execution.checks.
+
+### `execution.claims[].finding_sha256`
+
+string, default `none`.
+FindingSHA256 binds the claim to the exact finding text.
+
+### `execution.claims[].head`
+
+string, default `none`.
+Head is the immutable source revision the claim names.
+
+### `execution.claims[].kind`
+
+string, default `none`.
+Kind selects the supported go_build_failure claim.
+
+### `execution.claims[].path`
+
+string, default `none`.
+Path is the finding's repository-relative source file.
+
+### `execution.enabled`
+
+boolean, default `false`.
+Enabled permits the operator's registered checks to execute.
+
+### `execution.image`
+
+string, default `none`.
+Image is a locally available immutable Docker image ID.
+
+### `execution.required_for_fix`
+
+boolean, default `false`.
+RequiredForFix refuses proposals unless every baseline and candidate check passes.
+
+### `execution.risk_accepted`
+
+boolean, default `false`.
+RiskAccepted acknowledges the shared-kernel runtime boundary.
+
+### `execution.runtime`
+
+string, default `none`.
+Runtime selects runsc or an explicitly accepted trusted-corpus runtime.
+
+### `execution.trusted_corpus`
+
+boolean, default `false`.
+TrustedCorpus limits shared-kernel execution to operator-selected source.
 
 ## instructions
 
@@ -87,7 +155,7 @@ ESLintConfig is an absolute path to an eslint flat config outside the repository
 ### `linters.golangci_config`
 
 string, default `none`.
-GolangciConfig is an absolute path to a .golangci.yml outside the repository. Empty runs golangci-lint under open-nitpick's own config, materialized outside the repository.
+GolangciConfig is an absolute path to a .golangci.yml outside the repository. Empty runs golangci-lint under nitpick's own config, materialized outside the repository.
 
 ### `linters.max_severity`
 
@@ -169,7 +237,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.default.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.default.model`
 
@@ -190,6 +258,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.default.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.default.service_tier`
 
@@ -254,7 +327,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.embed.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.embed.model`
 
@@ -275,6 +348,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.embed.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.embed.service_tier`
 
@@ -339,7 +417,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.ensemble[].max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.ensemble[].model`
 
@@ -360,6 +438,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.ensemble[].retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.ensemble[].service_tier`
 
@@ -424,7 +507,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.fix.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.fix.model`
 
@@ -446,6 +529,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
 
+### `models.fix.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
+
 ### `models.fix.service_tier`
 
 string, default `none`.
@@ -462,6 +550,186 @@ number, default `0`.
 Temperature is passed through unchanged. Unset leaves the role's default, which is 0 for every role here: a review that varies between runs on the same diff is one nobody can hold to a measurement.
 
 ### `models.fix.timeout`
+
+duration, default `10m0s`.
+Timeout bounds one call, retries excluded.
+
+### `models.fix_critic.allow_private_endpoint`
+
+boolean, default `false`.
+AllowPrivateEndpoint permits base_url to use plain HTTP or resolve to a loopback or private address.
+
+### `models.fix_critic.api_key_env`
+
+string, default `none`.
+APIKeyEnv names the environment variable holding the credential.
+
+### `models.fix_critic.api_key_keyring`
+
+string, default `none`.
+APIKeyKeyring names a secret in the operating system's keystore as "service/account", for example "open-nitpick/synthetic". Empty still consults the keystore under a default name; see internal/llm/credential.go.
+
+### `models.fix_critic.base_url`
+
+string, default `none`.
+BaseURL points at an alternate endpoint.
+
+### `models.fix_critic.credential_command`
+
+list of string, default `none`.
+CredentialCommand is a command whose standard output is the credential, for a secret manager the keystore cannot reach: 1Password, AWS Secrets Manager, Vault.
+
+### `models.fix_critic.extra`
+
+map of string, default `none`.
+Extra carries provider-specific construction parameters (for example runpod's endpoint_id) straight through to the SDK.
+
+### `models.fix_critic.fallback`
+
+same keys as models.fix_critic, default `none`.
+Fallback is the model a role escalates to when this one cannot answer: a request cut at the output cap because the model looped, or structured output that never parsed.
+
+### `models.fix_critic.max_retries`
+
+integer, default `none`.
+MaxRetries bounds two loops, not one, and they multiply.
+
+### `models.fix_critic.max_tokens`
+
+integer, default `0`.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
+
+### `models.fix_critic.model`
+
+string, default `none`.
+Model is the model id as that provider spells it, which is not a name this project validates: an id the vendor does not serve fails at the call, not at load.
+
+### `models.fix_critic.provider`
+
+string, default `none`.
+Provider names the vendor or gateway the call goes to. "nitpick providers" prints the list.
+
+### `models.fix_critic.providers`
+
+list of string, default `none`.
+Providers pins a router to these upstream providers, tried in order, with no fallback beyond them.
+
+### `models.fix_critic.reasoning`
+
+string, default `none`.
+Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.fix_critic.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
+
+### `models.fix_critic.service_tier`
+
+string, default `none`.
+ServiceTier routes an OpenRouter request to a capacity grade: "default" for the standard tier, "flex" for discounted capacity that trades latency and availability for price, "priority" (alias "fast") for premium capacity at a higher rate. Empty is the provider's own default and sends no field.
+
+### `models.fix_critic.structured_output`
+
+string, default `auto`.
+StructuredOutput selects how findings are constrained to the schema: "auto" (default) prefers a JSON-Schema response format and falls back to JSON mode and then to prompt-carried text, "schema" forces the schema path, "json" forces JSON mode, "text" forces the text path, where the schema rides in the prompt and the reply is parsed leniently.
+
+### `models.fix_critic.temperature`
+
+number, default `0`.
+Temperature is passed through unchanged. Unset leaves the role's default, which is 0 for every role here: a review that varies between runs on the same diff is one nobody can hold to a measurement.
+
+### `models.fix_critic.timeout`
+
+duration, default `10m0s`.
+Timeout bounds one call, retries excluded.
+
+### `models.fix_review.allow_private_endpoint`
+
+boolean, default `false`.
+AllowPrivateEndpoint permits base_url to use plain HTTP or resolve to a loopback or private address.
+
+### `models.fix_review.api_key_env`
+
+string, default `none`.
+APIKeyEnv names the environment variable holding the credential.
+
+### `models.fix_review.api_key_keyring`
+
+string, default `none`.
+APIKeyKeyring names a secret in the operating system's keystore as "service/account", for example "open-nitpick/synthetic". Empty still consults the keystore under a default name; see internal/llm/credential.go.
+
+### `models.fix_review.base_url`
+
+string, default `none`.
+BaseURL points at an alternate endpoint.
+
+### `models.fix_review.credential_command`
+
+list of string, default `none`.
+CredentialCommand is a command whose standard output is the credential, for a secret manager the keystore cannot reach: 1Password, AWS Secrets Manager, Vault.
+
+### `models.fix_review.extra`
+
+map of string, default `none`.
+Extra carries provider-specific construction parameters (for example runpod's endpoint_id) straight through to the SDK.
+
+### `models.fix_review.fallback`
+
+same keys as models.fix_review, default `none`.
+Fallback is the model a role escalates to when this one cannot answer: a request cut at the output cap because the model looped, or structured output that never parsed.
+
+### `models.fix_review.max_retries`
+
+integer, default `none`.
+MaxRetries bounds two loops, not one, and they multiply.
+
+### `models.fix_review.max_tokens`
+
+integer, default `0`.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
+
+### `models.fix_review.model`
+
+string, default `none`.
+Model is the model id as that provider spells it, which is not a name this project validates: an id the vendor does not serve fails at the call, not at load.
+
+### `models.fix_review.provider`
+
+string, default `none`.
+Provider names the vendor or gateway the call goes to. "nitpick providers" prints the list.
+
+### `models.fix_review.providers`
+
+list of string, default `none`.
+Providers pins a router to these upstream providers, tried in order, with no fallback beyond them.
+
+### `models.fix_review.reasoning`
+
+string, default `none`.
+Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.fix_review.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
+
+### `models.fix_review.service_tier`
+
+string, default `none`.
+ServiceTier routes an OpenRouter request to a capacity grade: "default" for the standard tier, "flex" for discounted capacity that trades latency and availability for price, "priority" (alias "fast") for premium capacity at a higher rate. Empty is the provider's own default and sends no field.
+
+### `models.fix_review.structured_output`
+
+string, default `auto`.
+StructuredOutput selects how findings are constrained to the schema: "auto" (default) prefers a JSON-Schema response format and falls back to JSON mode and then to prompt-carried text, "schema" forces the schema path, "json" forces JSON mode, "text" forces the text path, where the schema rides in the prompt and the reply is parsed leniently.
+
+### `models.fix_review.temperature`
+
+number, default `0`.
+Temperature is passed through unchanged. Unset leaves the role's default, which is 0 for every role here: a review that varies between runs on the same diff is one nobody can hold to a measurement.
+
+### `models.fix_review.timeout`
 
 duration, default `10m0s`.
 Timeout bounds one call, retries excluded.
@@ -509,7 +777,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.review.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.review.model`
 
@@ -530,6 +798,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.review.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.review.service_tier`
 
@@ -594,7 +867,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.router.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.router.model`
 
@@ -615,6 +888,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.router.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.router.service_tier`
 
@@ -679,7 +957,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.routes[].ensemble[].max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.routes[].ensemble[].model`
 
@@ -700,6 +978,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.routes[].ensemble[].retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.routes[].ensemble[].service_tier`
 
@@ -789,7 +1072,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.routes[].review.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.routes[].review.model`
 
@@ -810,6 +1093,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.routes[].review.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.routes[].review.service_tier`
 
@@ -874,7 +1162,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.security.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.security.model`
 
@@ -895,6 +1183,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.security.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.security.service_tier`
 
@@ -959,7 +1252,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.triage.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.triage.model`
 
@@ -980,6 +1273,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.triage.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
 
 ### `models.triage.service_tier`
 
@@ -1044,7 +1342,7 @@ MaxRetries bounds two loops, not one, and they multiply.
 ### `models.validate.max_tokens`
 
 integer, default `0`.
-MaxTokens caps the response. Zero lets the provider decide, which is the shipped behaviour, and a cap too low truncates a finding rather than dropping it.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
 
 ### `models.validate.model`
 
@@ -1066,6 +1364,11 @@ Providers pins a router to these upstream providers, tried in order, with no fal
 string, default `none`.
 Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
 
+### `models.validate.retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
+
 ### `models.validate.service_tier`
 
 string, default `none`.
@@ -1085,6 +1388,163 @@ Temperature is passed through unchanged. Unset leaves the role's default, which 
 
 duration, default `10m0s`.
 Timeout bounds one call, retries excluded.
+
+### `models.validate_ensemble[].allow_private_endpoint`
+
+boolean, default `false`.
+AllowPrivateEndpoint permits base_url to use plain HTTP or resolve to a loopback or private address.
+
+### `models.validate_ensemble[].api_key_env`
+
+string, default `none`.
+APIKeyEnv names the environment variable holding the credential.
+
+### `models.validate_ensemble[].api_key_keyring`
+
+string, default `none`.
+APIKeyKeyring names a secret in the operating system's keystore as "service/account", for example "open-nitpick/synthetic". Empty still consults the keystore under a default name; see internal/llm/credential.go.
+
+### `models.validate_ensemble[].base_url`
+
+string, default `none`.
+BaseURL points at an alternate endpoint.
+
+### `models.validate_ensemble[].credential_command`
+
+list of string, default `none`.
+CredentialCommand is a command whose standard output is the credential, for a secret manager the keystore cannot reach: 1Password, AWS Secrets Manager, Vault.
+
+### `models.validate_ensemble[].extra`
+
+map of string, default `none`.
+Extra carries provider-specific construction parameters (for example runpod's endpoint_id) straight through to the SDK.
+
+### `models.validate_ensemble[].fallback`
+
+same keys as models.validate_ensemble[], default `none`.
+Fallback is the model a role escalates to when this one cannot answer: a request cut at the output cap because the model looped, or structured output that never parsed.
+
+### `models.validate_ensemble[].max_retries`
+
+integer, default `none`.
+MaxRetries bounds two loops, not one, and they multiply.
+
+### `models.validate_ensemble[].max_tokens`
+
+integer, default `0`.
+MaxTokens caps the response. Zero lets the provider decide, with one exception: an OpenRouter request that leaves reasoning on is capped at 16384 tokens, because a reasoning model with no cap can think past the call timeout (docs/findings.md).
+
+### `models.validate_ensemble[].model`
+
+string, default `none`.
+Model is the model id as that provider spells it, which is not a name this project validates: an id the vendor does not serve fails at the call, not at load.
+
+### `models.validate_ensemble[].provider`
+
+string, default `none`.
+Provider names the vendor or gateway the call goes to. "nitpick providers" prints the list.
+
+### `models.validate_ensemble[].providers`
+
+list of string, default `none`.
+Providers pins a router to these upstream providers, tried in order, with no fallback beyond them.
+
+### `models.validate_ensemble[].reasoning`
+
+string, default `none`.
+Reasoning bounds how much a reasoning model thinks before it answers: "minimal", "low", "medium", "high", "xhigh", "max", or "off" to ask for none. Unset leaves the model's own default, which is the shipped behaviour and the only setting any measurement here was taken under.
+
+### `models.validate_ensemble[].retry_max_tokens`
+
+integer, default `0`.
+RetryMaxTokens is the most a retry may raise max_tokens to when a model cannot turn reasoning off and spent its whole cap thinking.
+
+### `models.validate_ensemble[].service_tier`
+
+string, default `none`.
+ServiceTier routes an OpenRouter request to a capacity grade: "default" for the standard tier, "flex" for discounted capacity that trades latency and availability for price, "priority" (alias "fast") for premium capacity at a higher rate. Empty is the provider's own default and sends no field.
+
+### `models.validate_ensemble[].structured_output`
+
+string, default `auto`.
+StructuredOutput selects how findings are constrained to the schema: "auto" (default) prefers a JSON-Schema response format and falls back to JSON mode and then to prompt-carried text, "schema" forces the schema path, "json" forces JSON mode, "text" forces the text path, where the schema rides in the prompt and the reply is parsed leniently.
+
+### `models.validate_ensemble[].temperature`
+
+number, default `0`.
+Temperature is passed through unchanged. Unset leaves the role's default, which is 0 for every role here: a review that varies between runs on the same diff is one nobody can hold to a measurement.
+
+### `models.validate_ensemble[].timeout`
+
+duration, default `10m0s`.
+Timeout bounds one call, retries excluded.
+
+## observability
+
+### `observability.capture_content`
+
+boolean, default `true`.
+CaptureContent includes prompts and model outputs on generation spans, after secret redaction.
+
+### `observability.enabled`
+
+boolean, default `false`.
+Enabled turns the exporter on.
+
+### `observability.endpoint`
+
+string, default `none`.
+Endpoint is the collector's base URL for the otlp exporter, for example http://localhost:4318.
+
+### `observability.exporter`
+
+string, default `otlp`.
+Exporter selects otlp (any OTLP/HTTP collector), langfuse, which fills in Langfuse's OTLP path and Basic auth from the langfuse block, or investigation, which adds the bearer key from the investigation block.
+
+### `observability.headers_env`
+
+string, default `none`.
+HeadersEnv names an environment variable holding comma-separated key=value headers for the otlp exporter.
+
+### `observability.investigation.key_env`
+
+string, default `none`.
+KeyEnv names the environment variable holding the key.
+
+### `observability.investigation.key_file`
+
+string, default `none`.
+KeyFile is a file holding the key, tried after KeyEnv.
+
+### `observability.investigation.url`
+
+string, default `none`.
+URL is the Investigation server's base URL.
+
+### `observability.langfuse.host`
+
+string, default `https://cloud.langfuse.com`.
+Host is the Langfuse base URL.
+
+### `observability.langfuse.public_key_env`
+
+string, default `LANGFUSE_PUBLIC_KEY`.
+PublicKeyEnv names the environment variable holding the project's public key.
+
+### `observability.langfuse.secret_key_env`
+
+string, default `LANGFUSE_SECRET_KEY`.
+SecretKeyEnv names the environment variable holding the project's secret key.
+
+### `observability.sample_ratio`
+
+number, default `1`.
+SampleRatio is the fraction of review runs exported, between 0 and 1.
+
+### `observability.service_name`
+
+string, default `nitpick`.
+ServiceName is how a backend groups these traces.
 
 ## persona
 
@@ -1247,6 +1707,96 @@ Enabled turns on the residual path. review.approve.enabled must also be true; re
 string, default `info`.
 MaxSeverity is the highest published severity still eligible for the residual judge. One of: nit, info, warning.
 
+### `review.autofix.add_tests`
+
+boolean, default `none`.
+AddTests lets the implementer add one regression test to an existing test file.
+
+### `review.autofix.agent_rounds`
+
+integer, default `0`.
+AgentRounds is how many times the implementer and critic go round before the finding is left unfixed. Zero means 2.
+
+### `review.autofix.agent_turns`
+
+integer, default `0`.
+AgentTurns is the most model calls one role makes in one round. Zero means 8.
+
+### `review.autofix.agentic`
+
+boolean, default `false`.
+Agentic sends a finding that carries no suggestion through three roles that do not share a conversation, in place of the fix model alone.
+
+### `review.autofix.classes`
+
+list of string, default `none`.
+Classes limits the fix to findings of these classes, such as correctness or security. Empty means every class.
+
+### `review.autofix.denied_paths`
+
+list of string, default `none`.
+DeniedPaths are globs that no automatic fix may change, added to the built-in list that covers workflows, the reviewer's own configuration, lock files, keys and credentials.
+
+### `review.autofix.enabled`
+
+boolean, default `false`.
+Enabled lets `nitpick autofix` run.
+
+### `review.autofix.escalate_to_agent`
+
+boolean, default `false`.
+EscalateToAgent falls back from the fast fix model to the three-role agentic pipeline when findings fail checks or the critic, while never escalating findings the fix model explicitly declined.
+
+### `review.autofix.fix_partial`
+
+boolean, default `false`.
+FixPartial lets autofix fix a finding that an expert confirmed against only part of its evidence, because the rest was over the prompt limit.
+
+### `review.autofix.max_attempts`
+
+integer, default `0`.
+MaxAttempts is how many times the model tries one set of findings, given what the checks printed after a failure. Zero means 2.
+
+### `review.autofix.max_changed_lines`
+
+integer, default `0`.
+MaxChangedLines bounds the lines added and removed across a whole proposal. Zero means 400.
+
+### `review.autofix.max_files`
+
+integer, default `0`.
+MaxFiles bounds how many files one proposal changes. Zero means 10.
+
+### `review.autofix.max_findings`
+
+integer, default `0`.
+MaxFindings caps how many findings one pass fixes, most severe first. Zero means 5.
+
+### `review.autofix.max_per_pull_request`
+
+integer, default `0`.
+MaxPerPullRequest bounds how many fix pull requests the reviewer opens for one pull request, counting the branches it already made. Zero means 3.
+
+### `review.autofix.min_severity`
+
+string, default `none`.
+MinSeverity is the least severe finding that is fixed: critical, error, warning, info or nit. Empty means error.
+
+### `review.autofix.require_checks`
+
+boolean, default `none`.
+RequireChecks refuses to propose a change that the checks did not pass, or that no check was run for. Unset means true: an automatic fix is proposed only when execution.checks ran and passed.
+
+### `review.autofix.use_model`
+
+boolean, default `false`.
+UseModel lets the models.fix model handle a finding that carries no suggestion to apply.
+
+### `review.autofix.verify_completeness`
+
+boolean, default `false`.
+VerifyCompleteness runs the fix critic on non-agentic model fixes after checks pass so symptom-only or partial fixes are sent back for another attempt or rejected instead of proposed.
+
 ### `review.budget.completion_ratio`
 
 number, default `0.25`.
@@ -1280,27 +1830,187 @@ Output is dollars per million completion tokens, on the same terms.
 ### `review.budget.scope`
 
 string, default `run`.
-Scope says what the ceiling covers. One of: run, pull_request.
+Scope says what the ceiling covers (each invocation independently, or cumulative across pushes via the sticky summary's budget-spent marker). One of: run, pull_request.
 
 ### `review.concurrency`
 
 integer, default `4`.
 Concurrency bounds in-flight model calls.
 
+### `review.critique`
+
+boolean, default `none`.
+Critique grades each model finding against the diff around the line it cites, in one call for the whole review, and withholds the ones the code does not support.
+
+### `review.deep.agents`
+
+list of string, default `[general security]`.
+Agents names the reviewers that read each batch in parallel: general reviews with the ordinary prompt, and security looks only for vulnerabilities.
+
+### `review.deep.confidence_floor`
+
+number, default `0.55`.
+ConfidenceFloor is the confidence a finding needs to be posted.
+
+### `review.deep.coverage_sweep`
+
+boolean, default `true`.
+CoverageSweep runs focused per-file audit shards in parallel with the whole-PR agents so small or late files receive dedicated line-by-line scrutiny alongside cross-file analysis.
+
+### `review.deep.critique`
+
+boolean, default `true`.
+Critique grades each finding that passed the floor against the code it cites, using repository tools when needed to check cross-file claims, and withholds the ones the code does not support.
+
+### `review.deep.low_priority_cap`
+
+integer, default `8`.
+LowPriorityCap keeps at most this many info and nit findings a review.
+
+### `review.deep.max_files_per_request`
+
+integer, default `60`.
+MaxFilesPerRequest replaces review.max_files_per_request, so a pull request is read as a whole.
+
+### `review.deep.max_tokens`
+
+integer, default `0`.
+MaxTokens caps the output of each agent call, reasoning included, and of its final submission. Zero caps a turn at 16,384 tokens and the final submission, which is asked for without reasoning, at 8,192.
+
+### `review.deep.max_turns`
+
+integer, default `10`.
+MaxTurns bounds how many times each agent is asked before it must submit what it has found.
+
+### `review.deep.prompts`
+
+string, default `mira`.
+Prompts names the instructions the agents review under. "mira", the default, uses the general and security prompts of Mira (https://github.com/miracodeai/mira, Apache License 2.0), adapted to this tool's findings; see NOTICE for what was changed. "nitpick", or empty, keeps this tool's own.
+
+### `review.deep.reasoning`
+
+string, default `low`.
+Reasoning is the agents' reasoning level, whatever the review model's own. One of: minimal, low, medium, high, xhigh, max, off.
+
+### `review.deep.temperature`
+
+number, default `0.2`.
+Temperature is the agents' sampling temperature, whatever the review model's own.
+
+### `review.deep.timeout`
+
+duration, default `15m0s`.
+Timeout is the wall-clock budget of one agent on one batch.
+
+### `review.deep.token_budget_per_request`
+
+integer, default `120000`.
+TokenBudgetPerRequest replaces review.token_budget_per_request.
+
 ### `review.fail_on`
 
 string, default `none`.
 FailOn is the lowest severity that makes the run exit non-zero. "none" disables this finding threshold, not required stages or practice policy. One of: none, nit, info, warning, error, critical.
+
+### `review.fence_diff`
+
+boolean, default `false`.
+FenceDiff puts the diff of the main review request between the code-under-review markers and defangs it, as the router, validation and critique requests already do.
+
+### `review.finding_index`
+
+boolean, default `none`.
+FindingIndex lists the posted inline findings, linked to their lines, at the end of the summary.
+
+### `review.finding_index_grouped`
+
+boolean, default `false`.
+FindingIndexGrouped lists the findings under one collapsed row per severity, each with its count, in place of the single table.
+
+### `review.finding_index_off_diff`
+
+boolean, default `false`.
+FindingIndexOffDiff lists the findings whose evidence is not on a line the forge can comment on, in the same index as the inline ones, under their own count.
+
+### `review.fix_prompt_all`
+
+boolean, default `false`.
+FixPromptAll adds one collapsed block to the summary holding a single prompt that covers every finding in the review, the ones off the diff included, so a person or a coding agent can fix them in one pass.
 
 ### `review.flow`
 
 boolean, default `false`.
 Flow draws, in the walkthrough, how the functions a change edits are reached and what they reach: the callers up to an entry point and the callees down to effects on the outside world, from Go source only.
 
+### `review.generation_lookups`
+
+boolean, default `false`.
+GenerationLookups permits one bounded repository lookup round in ordinary review generation.
+
+### `review.grounding.analysis_timeout`
+
+duration, default `20s`.
+AnalysisTimeout bounds the bundled in-process Go (go/types) and AST semantic analysis per review.
+
+### `review.grounding.cache`
+
+boolean, default `true`.
+Cache persists parsed per-blob AST symbol/import/call summaries under $XDG_CACHE_HOME/nitpick/lsp (overridable via NITPICK_LSP_CACHE_DIR).
+
+### `review.grounding.enabled`
+
+boolean, default `true`.
+Enabled turns deterministic claim grounding on or off.
+
+### `review.grounding.init_timeout`
+
+duration, default `15s`.
+InitTimeout bounds cold-start initialization of a single LSP server.
+
+### `review.grounding.lsp`
+
+string, default `auto`.
+LSP controls lazy per-language JSON-RPC LSP clients (gopls, typescript-language-server, pyright-langserver, jdtls, solargraph). One of: auto, off.
+
+### `review.grounding.query_timeout`
+
+duration, default `5s`.
+QueryTimeout bounds one on-demand LSP or symbol resolution query.
+
+### `review.grounding.tree_sitter`
+
+boolean, default `true`.
+TreeSitter enables pure-Go tree-sitter AST symbol resolution across Go, TypeScript/TSX, JavaScript, Python, Java, Ruby, C#, and Rust.
+
+### `review.grounding.typecheck`
+
+string, default `auto`.
+Typecheck controls flag-isolated CLI typecheckers (go vet, tsc, pyright). One of: auto, off.
+
+### `review.grounding.typecheck_timeout`
+
+duration, default `30s`.
+TypecheckTimeout bounds one CLI typechecker invocation.
+
+### `review.grounding.verify_turns`
+
+integer, default `3`.
+VerifyTurns caps targeted verification lookup turns enforced in deep_critique before a submission is accepted.
+
 ### `review.ignore`
 
 list of string, default `[**/vendor/** **/node_modules/** **/testdata/** **/dist/** **/build/** **/*.pb.go **/*.gen.go **/*_generated.go **/*.min.js **/*.map **/go.sum **/package-lock.json **/pnpm-lock.yaml **/yarn.lock **/Cargo.lock **/poetry.lock **/*.snap **/*.svg **/*.png **/*.jpg **/*.gif **/*.ico **/*.pdf]`.
 Ignore lists doublestar globs excluded from review.
+
+### `review.images`
+
+boolean, default `false`.
+Images shows each inline comment's severity as a badge image instead of an emoji.
+
+### `review.images_url`
+
+string, default `https://nitpick-oss.github.io/nitpick/assets/review/v1`.
+ImagesURL is the directory the badge images are served from, with no trailing slash. Empty uses the published set.
 
 ### `review.include_full_files`
 
@@ -1311,6 +2021,21 @@ IncludeFullFiles sends whole changed files alongside the diff when the token bud
 
 boolean, default `true`.
 Incremental reuses successful model requests from the previous PR review when their prompts, context, model and policy still match.
+
+### `review.jev.api_key_env`
+
+string, default `none`.
+APIKeyEnv names the environment variable holding the OpenRouter key. Empty means OPENROUTER_API_KEY.
+
+### `review.jev.model`
+
+string, default `none`.
+Model is the decision model as OpenRouter names it. Empty selects the built-in default, which the jev package defines.
+
+### `review.jev.threshold`
+
+number, default `0`.
+Threshold is the lowest bug plus error probability a finding may have and be kept, from 0 to 1.
 
 ### `review.knowledge`
 
@@ -1337,6 +2062,71 @@ KnowledgeQuery is what gets embedded to retrieve against: "batch", the changed l
 integer, default `0`.
 KnowledgeTokens bounds the retrieved section, counted with its own framing. Zero is unbounded, which is what shipped: the section carries at most five entries and the ceiling below is what a measurement would tighten.
 
+### `review.learnings.enabled`
+
+boolean, default `false`.
+Enabled includes accepted repository references in review prompts.
+
+### `review.learnings.learn_from_replies`
+
+boolean, default `false`.
+LearnFromReplies lets a person ask for a learning to be drafted from a reply under one of the reviewer's findings.
+
+### `review.learnings.max_auto_per_file`
+
+integer, default `0`.
+MaxAutoPerFile caps active automatic learnings per file. Zero uses 3.
+
+### `review.learnings.max_auto_per_repo`
+
+integer, default `0`.
+MaxAutoPerRepo caps active automatic learnings per repository. Zero uses 25.
+
+### `review.learnings.max_tokens`
+
+integer, default `0`.
+MaxTokens caps the complete rendered section. Zero selects the built-in cap of 2,000 tokens; it does not mean unbounded.
+
+### `review.learnings.min_people`
+
+integer, default `0`.
+MinPeople is the minimum distinct reviewers with write access required for an automatic exception. Zero uses the default of 2.
+
+### `review.learnings.min_pull_requests`
+
+integer, default `0`.
+MinPullRequests is the minimum distinct merged pull requests required for an automatic exception. Zero uses the default of 2.
+
+### `review.learnings.min_signals`
+
+integer, default `0`.
+MinSignals is the minimum qualifying resolutions required before a file/class exception is proposed or activated automatically. Zero uses the default of 3.
+
+### `review.learnings.mode`
+
+string, default `none`.
+Mode controls automatic learning from forge signals and measured standards: off (default), approve (reply-driven drafts), propose (signal-driven draft proposals), or auto (operator-owned server store with expiry and revocation).
+
+### `review.learnings.repository`
+
+string, default `none`.
+Repository is the operator-authorized repository identity bound to each reference.
+
+### `review.learnings.require_other_accepter`
+
+boolean, default `false`.
+RequireOtherAccepter refuses an acceptance from the author of the pull request the learning was drafted on.
+
+### `review.learnings.ttl_days`
+
+integer, default `0`.
+TTLDays is how long an automatic learning remains active without recurring signals. Zero uses the default of 90 days.
+
+### `review.max_design_tasks`
+
+integer, default `24`.
+MaxDesignTasks caps how many design tasks a review runs, 24 by default. Zero is no cap.
+
 ### `review.max_file_bytes`
 
 integer, default `262144`.
@@ -1352,10 +2142,20 @@ MaxFiles caps how many changed files are reviewed in one run.
 integer, default `6`.
 MaxFilesPerRequest caps how many files are batched into one call.
 
+### `review.max_rounds`
+
+integer, default `0`.
+MaxRounds ends a series of reviews of one pull request.
+
 ### `review.mention`
 
-string, default `@open-nitpick`.
-Mention is the handle a comment uses to talk to the reviewer: "@open-nitpick review" resumes, "@open-nitpick restart-review" starts fresh, "@open-nitpick resolve" closes the thread; anything else is a question.
+string, default `@nitpick-review`.
+Mention is the handle a comment uses to talk to the reviewer: "@nitpick-review review" resumes, "@nitpick-review restart-review" starts fresh, "@nitpick-review resolve" closes the thread; anything else is a question.
+
+### `review.merge_risk`
+
+boolean, default `false`.
+MergeRisk adds a merge risk score (0-100), risk gauge graphic, and expandable Risk Details breakdown to the review summary.
 
 ### `review.min_severity`
 
@@ -1397,6 +2197,16 @@ RelatedContextTokens bounds how much related context is attached per batch.
 boolean, default `true`.
 ResolveSuperseded lets an incremental run resolve its own earlier comment threads when the lines they pointed at changed and the finding did not recur, with a reply saying so.
 
+### `review.respond.dismiss.allow_author`
+
+boolean, default `true`.
+AllowAuthor lets the pull request's author close findings on their own change. Unset means on: the author is who the findings are for, and a reviewer that argues with them about whether they may answer it has made itself an adversary.
+
+### `review.respond.dismiss.authority`
+
+string, default `codeowners`.
+Authority picks whose reply or resolve command closes a finding. Empty means codeowners. One of: codeowners, association.
+
 ### `review.respond.fix.from`
 
 list of string, default `[owner member collaborator]`.
@@ -1437,6 +2247,11 @@ Slop asks the model for, and publishes, findings in the slop class: generated-lo
 boolean, default `false`.
 Standards hands the reviewer the conventions this repository was measured to follow, counted at the base revision.
 
+### `review.stop_at`
+
+string, default `none`.
+StopAt is the lowest severity that keeps a series of reviews going. One of: none, nit, info, warning, error, critical.
+
 ### `review.summary`
 
 boolean, default `true`.
@@ -1447,6 +2262,11 @@ Summary emits a walkthrough summary alongside inline comments.
 string, default `receipt`.
 SummaryStyle chooses how the walkthrough at the top of a review is produced. One of: receipt, prose.
 
+### `review.thread`
+
+string, default `review`.
+Thread chooses where the summary lives: as the body of the review ("review", the default) or as one pull request comment edited in place each round ("sticky").
+
 ### `review.token_budget_per_request`
 
 integer, default `60000`.
@@ -1456,6 +2276,31 @@ TokenBudgetPerRequest bounds the context assembled for a single model call, incl
 
 boolean, default `false`.
 TriageNoNewClaims restores the reviewer's own words over anything triage rewrote, so triage may select, drop, group and re-anchor findings but may not author them.
+
+### `review.verify`
+
+string, default `none`.
+Verify turns on a pass that checks each model finding against the repository with read_file and grep_repo, and withholds the ones it does not confirm. "confirmed" keeps only findings the checker confirmed; "not_refuted" also keeps the ones it could not settle. Empty is off.
+
+### `review.votes`
+
+integer, default `0`.
+Votes reviews each batch of files this many times at once and keeps the findings a majority of the runs report, so a finding only one run produced is dropped before the critique and triage see it. Zero and one review once.
+
+### `review.walkthrough.diagram`
+
+boolean, default `false`.
+Diagram appends a Mermaid flowchart grouping changed directories and files when two or more files changed.
+
+### `review.walkthrough.enabled`
+
+boolean, default `false`.
+Enabled appends a collapsed file-by-file change summary table to the review summary.
+
+### `review.whole_pull_request`
+
+boolean, default `none`.
+WholePullRequest sends each pull request to the model in one request instead of batches of review.max_files_per_request files, so a defect whose cause and effect sit in different files is read together.
 
 ## security
 
@@ -1473,6 +2318,18 @@ FailOn is the lowest finding severity that fails a complete security run. One of
 
 boolean, default `true`.
 Model turns the optional security model pass on.
+
+## server
+
+### `server.gateway`
+
+boolean, default `false`.
+Gateway sends the model requests of every spec that names no credential or address of its own through the server, which holds the provider keys and enforces the spend caps.
+
+### `server.url`
+
+string, default `none`.
+URL is the server's address, such as https://np.example.com.
 
 ## standards
 

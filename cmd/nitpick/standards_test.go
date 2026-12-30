@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/review"
-	"github.com/jdziat/open-nitpick/internal/standards"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/standards"
 )
 
 // A disabled entry that names no probe is refused.
@@ -440,11 +440,52 @@ func TestRunStandardsWritesAndRefusesTheWrongPairs(t *testing.T) {
 // with nothing saying why.
 func TestTheCommandAndTheReviewerSkipTheSameDirectories(t *testing.T) {
 	for _, name := range []string{
-		"website", "dist", "public", ".website", "testdata",
+		"website", "dist", "ui_dist", "public", ".website", "testdata",
 		"internal", "cmd", "docs", "",
 	} {
 		if got, want := skipStandardsDir(name), review.SkipsForStandards(name); got != want {
 			t.Errorf("%q: the command skips=%v and the reviewer skips=%v", name, got, want)
 		}
+	}
+}
+
+func TestStandardsReadsRepositoryConfigFromTheNamedBase(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init", "-q", "-b", "main")
+	write(t, dir, "a.go", "package p\n")
+	write(t, dir, ".nitpick.yaml", "standards:\n  min_sites: 500\n")
+	write(t, dir, "policy.yaml", "standards:\n  min_sites: 800\n")
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-qm", "base")
+	git(t, dir, "tag", "accepted")
+	write(t, dir, ".nitpick.yaml", "standards:\n  min_sites: 42\n")
+	write(t, dir, "policy.yaml", "standards:\n  min_sites: 42\n")
+	write(t, dir, "new-policy.yaml", "standards:\n  min_sites: 42\n")
+	git(t, dir, "commit", "-qam", "change policy")
+	write(t, dir, "a.go", "package p\n\nvar n = 1\n")
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want int
+	}{
+		{name: "default path", want: 500},
+		{name: "explicit repository path", path: filepath.Join(dir, "policy.yaml"), want: 800},
+		{name: "absent from base", path: filepath.Join(dir, "new-policy.yaml"), want: standards.DefaultMinSites},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"-repo", dir, "-base", "accepted"}
+			if tc.path != "" {
+				args = append(args, "-config", tc.path)
+			}
+			out := captureStdout(t, func() {
+				if err := runStandards(t.Context(), args); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if !strings.Contains(out, fmt.Sprintf("over %d+ sites", tc.want)) {
+				t.Errorf("report is missing the base floor %d", tc.want)
+			}
+		})
 	}
 }

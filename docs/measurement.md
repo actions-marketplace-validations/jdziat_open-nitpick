@@ -2,9 +2,8 @@
 
 What has to hold before a number out of `internal/evals` is worth acting on.
 
-These are not style preferences. Every rule below was written because the harness
-produced a confident wrong number and something downstream believed it. The
-provenance is in [Findings](findings.md); this file is the checklist.
+The checklist a number from `internal/evals` passes before it is published.
+[Findings](findings.md) records the failure each rule came from.
 
 ## The two kinds of column, and why it matters
 
@@ -66,7 +65,7 @@ were judged, not how many samples exist. `COV` is the denominator that makes a
 comparison legitimate; `N` is what the rates divide by.
 
 **Rule 6: there is no cross-tool severity score. WITHDRAWN, twice.** Incumbent
-publishes ~3 severity levels; open-nitpick publishes 5. Comparing them at full
+publishes ~3 severity levels; nitpick publishes 5. Comparing them at full
 resolution is a category error in whichever direction the mapping happens to
 round: that was the first attempt, correcting for it in the parser, and it was
 retracted. The second attempt corrected for it at comparison time, coarsening
@@ -248,7 +247,7 @@ A reviewer that reports nothing except this corpus's `critical` plants, and call
 them `critical`, therefore scores `O-ACC` 1.000 with no inflation and no
 understatement: an exact tie with a perfectly calibrated reviewer, on 4 of 29
 plants. Selective silence is not calibration. `O-COV` is the share of planted
-defects the triple covers and is printed with it, never without.
+defects the triple covers and is always printed with it.
 
 The same strategy defeated the *description* too, and for the same reason. The
 vocabulary block omitted levels nobody located, so this reviewer's page was one
@@ -293,7 +292,7 @@ definitions, and no fixture's value rises under the union: the change was
 measured against the competitor before it was adopted, because a scoring change
 that only ever moves numbers our way is one nobody should believe.
 
-`NOISE` asks whether a finding is **near** the defect it names, not only whether
+`NOISE` asks whether a finding is **near** the defect it names, as well as whether
 it names one. Ignoring position, 36 boilerplate one-liners on a grid, each
 titled "check nil, race and secret handling", were credited against every plant
 in their file and counted as noise for none: `NOISE` 0, the value a perfect
@@ -337,7 +336,7 @@ behaviour by being handed the number the column would print if it did. Running
 the real path also cost one row its justification: measured properly, a
 line-by-line spammer is *more* expensive than an explained reviewer, so `$/DEFECT`
 caught it and `NOISE` was not load-bearing at all. What is cheap is
-refusing to explain, not filing more.
+refusing to explain.
 
 **Rule 6d: ask what maximises every column, before publishing it.** The banded
 column shipped because nobody did. `PublishedMetrics` registers every model-free
@@ -406,7 +405,7 @@ the degenerate case: one file, one batch, one call.
 ## Trusting a test
 
 **Rule 9: a guard test must fail under mutation.** Break the thing it guards and
-watch it go red; if it stays green it is decoration. This harness has shipped
+watch it go red; if it stays green it is decoration. This runner has shipped
 three tests that passed against the bug they named:
 
 - a severity-voice test that compared text from *before* the section it was
@@ -529,7 +528,7 @@ rather than edited into the rule.**
   all of them inside the radius, renders NOISE 0.00, the value a perfectly
   calibrated reviewer earns. That is `radiusSpamReview` in the degenerate table,
   and it is caught by ANCHOR (which unions every finding claiming one defect) and
-  by L/DEF, not by NOISE.
+  by L/DEF, and NOISE does not see it.
 - *Condition 4 thresholds a MAXIMUM against another reviewer's maximum, and a
   maximum is not a bound on the behaviour the condition names.* The incumbent's
   ANCHOR is its single worst finding. Read as "no wider than theirs", that one
@@ -649,3 +648,11 @@ checks anchors, self-credit, and that no keyword is a token of the change, and
 nothing more. A number from it is a measurement of this corpus by this
 instrument, and the sentence that reports it should say so. Its first spend is
 recorded in [Findings](findings.md#related-context-on-the-multi-file-corpus).
+
+The [selected execution pilot](guide/execution-evidence.md) establishes only
+whether named checks ran on exact snapshots. A passing build or test does not
+establish semantic repair or refute a behavioral finding. The offline feasibility
+sampler leaves unknown human labels unknown and reports sensitivity bounds;
+its `precision_ceiling` is optimistic, not measured precision. Quality promotion
+still requires the registered G1/G2/G3 protocol, frozen thresholds and funded
+human adjudication described in the revised remediation plan.

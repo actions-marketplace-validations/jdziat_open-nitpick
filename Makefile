@@ -2,7 +2,8 @@ BINARY := nitpick
 PKG    := ./cmd/nitpick
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-LDFLAGS := -s -w -X main.version=$(VERSION)
+COMMIT  ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
+LDFLAGS := -s -w -X main.version=$(VERSION) -X github.com/nitpick-oss/nitpick/internal/buildinfo.Version=$(VERSION) -X github.com/nitpick-oss/nitpick/internal/buildinfo.Commit=$(COMMIT)
 
 .PHONY: all
 all: check build
@@ -14,6 +15,20 @@ build:
 .PHONY: install
 install:
 	go install -ldflags '$(LDFLAGS)' $(PKG)
+
+# The hub UI: the web app under ui/ is built with Node, then copied into the
+# directory the server embeds. A go build without it produces a server whose UI
+# pages say the UI was not built; the release image runs both steps. Dependencies
+# install from the lockfile with install scripts off.
+.PHONY: ui
+ui:
+	cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build
+	go run ./internal/server/uibuild
+
+# nitpick-server with the UI in it.
+.PHONY: server
+server: ui
+	go build -ldflags '$(LDFLAGS)' -o bin/nitpick-server ./cmd/nitpick-server
 
 # Cross-compiled release binaries, named the way action.yml downloads them:
 #   dist/nitpick_<version>_<os>_<arch>[.exe]  plus dist/checksums.txt
@@ -64,23 +79,12 @@ docs-reference:
 
 docs: docs-reference
 	./scripts/check-cli-reference.sh
-	rm -rf .website && mkdir -p .website/docs
-	cp website/index.md .website/index.md
-	cp -r docs/. .website/docs/
-	sed -E 's#\]\(docs/#](#g' SECURITY.md > .website/docs/security.md
-	# Rejected logo concepts are not documentation and were reachable in
-	# production until this line. logo.jpg joined them: 94 KB of the published
-	# site that no page, template or stylesheet names.
-	cp -r website/assets .website/assets && rm -rf .website/assets/logo-candidates .website/assets/logo.jpg
-	for f in $$(find .website/docs -name '*.md'); do sed -E -e 's#\]\(\.\./(internal|cmd|action|notes|\.github)/#](https://github.com/jdziat/open-nitpick/blob/main/\1/#g' "$$f" > "$$f.tmp" && mv "$$f.tmp" "$$f"; done
-	mkdocs build
-	# edit_uri is resolved against the staged path, so a page staged under a
-	# name the repository does not have ships a dead View source link. This
-	# scans every built page's link and fails on a target that is not a file.
+	cd website && npm ci --ignore-scripts --no-audit --no-fund && npm run build
 	./scripts/check-view-source.py
 
-docs-serve: docs
-	mkdocs serve -a 127.0.0.1:8321 -w README.md -w docs -w website -w mkdocs.yml
+docs-serve: docs-reference
+	./scripts/check-cli-reference.sh
+	cd website && npm run dev
 
 .PHONY: lint
 lint:
@@ -104,6 +108,10 @@ review: build
 .PHONY: clean
 clean:
 	rm -rf bin coverage.out
+
+.PHONY: hooks
+hooks:
+	git config core.hooksPath .githooks
 
 # --- Evaluation against real models -----------------------------------------
 # Calls real endpoints and costs money, so it is excluded from `make check`.
@@ -336,8 +344,8 @@ QUICK ?= z-ai/glm-5.3-flash
 # with related context off and on. What to run after editing a prompt.
 .PHONY: quick
 quick:
-	$(MAKE) benchmark-multifile MODELS='$(QUICK)' RUNS='$(or $(RUNS),1)' FIXTURES='$(or $(FIXTURES),$(TUNING))'
-	$(MAKE) benchmark-multifile MODELS='$(QUICK)' RUNS='$(or $(RUNS),1)'
+	$(MAKE) benchmark-multifile MODELS='$(QUICK)' RUNS='$(or $(RUNS),1)' FIXTURES='$(or $(FIXTURES),$(TUNING))' $(if $(DUMP),DUMP='$(DUMP).tuning.jsonl') $(if $(CAPTURE),CAPTURE='$(CAPTURE)/tuning')
+	$(MAKE) benchmark-multifile MODELS='$(QUICK)' RUNS='$(or $(RUNS),1)' $(if $(DUMP),DUMP='$(DUMP).multifile.jsonl') $(if $(CAPTURE),CAPTURE='$(CAPTURE)/multifile')
 
 # Judge-free head-to-head on the MULTI-FILE corpus: every model with related
 # context off and on, against every incumbent with a cached or collectable
@@ -377,11 +385,31 @@ eval-security:
 eval-security-heldout:
 	NITPICK_EVAL_SECURITY=1 NITPICK_EVAL_SECURITY_DEPTH='$(or $(DEPTH),deep)' $(MAKE) benchmark-multifile FIXTURES='$(SECURITY_HELD_OUT)' MODELS='$(or $(MODELS),$(SECURITY_MODELS))' RUNS='$(or $(RUNS),2)'
 
+# The Martian benchmark bakeoff. The inputs live outside
+# the repository: BAKEOFF is a directory holding inputs/ (from Mira's
+# prepare_benchmark_inputs.py), repos/ (from tools/bakeoff/build_repos.py),
+# bench/ (the pinned upstream checkout) and deps/ (its Python dependencies).
+# MIRA is a Mira checkout, whose scorer is the one the published numbers use.
+# One pass of this checkout's nitpick, written to $(BAKEOFF)/runs/$(NAME), then
+# scored into $(BAKEOFF)/scores/$(NAME). Compare arms with tools/bakeoff/compare.py.
+.PHONY: bakeoff
+bakeoff:
+	@test -n "$(BAKEOFF)" -a -n "$(MIRA)" -a -n "$(NAME)" || { echo "set BAKEOFF, MIRA and NAME"; exit 2; }
+	go build -o $(BAKEOFF)/bin/nitpick-$(NAME) ./cmd/nitpick
+	python3 tools/bakeoff/run_nitpick.py --repos $(BAKEOFF)/repos --inputs $(BAKEOFF)/inputs \
+		--out $(BAKEOFF)/runs/$(NAME) --binary $(BAKEOFF)/bin/nitpick-$(NAME) \
+		$(if $(MODEL),--model '$(MODEL)') $(if $(CONFIG),--config '$(CONFIG)')
+	cd $(MIRA) && uv run python scripts/score_snapshot_runs.py --benchmark $(BAKEOFF)/bench \
+		--inputs $(BAKEOFF)/inputs --dependency-path $(BAKEOFF)/deps \
+		--run $(NAME)=$(BAKEOFF)/runs/$(NAME) --output $(BAKEOFF)/scores/$(NAME)
+
 .PHONY: benchmark-multifile
 benchmark-multifile:
 	$(if $(MODELS),NITPICK_EVAL_MODELS='$(MODELS)') \
 	$(if $(FIXTURES),NITPICK_EVAL_FIXTURES='$(FIXTURES)') \
 	$(if $(RUNS),NITPICK_EVAL_RUNS='$(RUNS)') \
+	$(if $(DUMP),NITPICK_EVAL_DUMP='$(DUMP)') \
+	$(if $(CAPTURE),NITPICK_EVAL_CAPTURE='$(CAPTURE)') \
 	$(if $(REASONING),NITPICK_EVAL_REASONING='$(REASONING)') \
 	$(if $(TIMEOUT),NITPICK_EVAL_TIMEOUT='$(TIMEOUT)') \
 	$(if $(ENGINE_LOG),NITPICK_EVAL_ENGINE_LOG='$(ENGINE_LOG)') \

@@ -11,8 +11,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // variant is one persona configuration under test.
@@ -22,22 +22,6 @@ type variant struct {
 }
 
 func boolPtr(b bool) *bool { return &b }
-
-// nitpickVariants isolate the nitpick axis with voice held constant, so a
-// difference in the score is attributable to scope rather than wording.
-func nitpickVariants() []variant {
-	base := config.DefaultPersona()
-
-	out := make([]variant, 0, 4)
-	for _, level := range []config.NitpickLevel{
-		config.NitpickOff, config.NitpickMinimal, config.NitpickNormal, config.NitpickPedantic,
-	} {
-		p := base
-		p.Nitpick = level
-		out = append(out, variant{Name: "nitpick=" + string(level), Persona: p})
-	}
-	return out
-}
 
 // voiceVariants isolate the wording axes with scope held constant.
 func voiceVariants() []variant {
@@ -153,7 +137,7 @@ func runLevels(
 ) ([]scored, []DumpSample) {
 	t.Helper()
 
-	ctx := context.Background()
+	ctx := t.Context()
 
 	out := make([]scored, len(levels))
 	for i, l := range levels {
@@ -504,7 +488,7 @@ func TestJudgeModelsScoresFixtureReviews(t *testing.T) {
 		"are the judge's opinion and are NOT re-derivable from it without a judging pass "+
 		"(`make rejudge REJUDGE=%s`).", dumpPath, dumpPath)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	persona := config.DefaultPersona()
 
 	type job struct {
@@ -825,7 +809,7 @@ func reportJudgedModels(
 	//
 	var mismatched []string
 	for _, r := range rows {
-		if r.cross.HaveSecond && !r.cross.SameStimulus() {
+		if !r.cross.HaveSecond || !r.cross.SameStimulus() {
 			mismatched = append(mismatched, r.model)
 		}
 	}
@@ -1040,7 +1024,7 @@ func reportJudgedModels(
 	}
 }
 
-// TestBenchmarkAgainstIncumbent runs Incumbent and open-nitpick over the same
+// TestBenchmarkAgainstIncumbent runs Incumbent and nitpick over the same
 // fixtures and has the same judge assess both.
 //
 // This is the comparison that matters: Incumbent is the incumbent this project
@@ -1051,13 +1035,13 @@ func reportJudgedModels(
 // reviewer's own prompt and model.
 //
 // One asymmetry is neither, and reading the GRADE column without it is a
-// mistake: judgeRequest shows the judge open-nitpick's configured persona and
+// mistake: judgeRequest shows the judge nitpick's configured persona and
 // restricts `missed` to that persona's scope, for both contenders. Incumbent
 // never received that specification, so ToneAdherence, ToneOff and Missed grade
 // it on adherence to a document only its opponent was given. Treat the tone and
 // scope components of its grade as a measure of house-style fit, not quality.
 func TestBenchmarkAgainstIncumbent(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if !IncumbentAvailable(ctx) {
 		t.Skip("incumbent CLI not installed or not authenticated; run 'incumbent auth login'")
@@ -1234,7 +1218,7 @@ func TestBenchmarkAgainstIncumbent(t *testing.T) {
 
 	for _, fx := range opts.Fixtures {
 		// Incumbent needs its own checkout: it reviews the working tree in
-		// place, exactly as open-nitpick does.
+		// place, exactly as nitpick does.
 		wg.Add(1)
 		go func(fx Fixture) {
 			defer wg.Done()
@@ -1322,7 +1306,7 @@ func TestBenchmarkAgainstIncumbent(t *testing.T) {
 // already cached. The free CLI allowance is small enough that a single pass is
 // unlikely to finish, which is exactly why this is separate from scoring.
 func TestCollectIncumbentCachesMissingReviews(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if !IncumbentAvailable(ctx) {
 		t.Skip("incumbent CLI not installed or not authenticated")
@@ -1363,7 +1347,7 @@ func TestCollectIncumbentCachesMissingReviews(t *testing.T) {
 func runVoiceAxis(t *testing.T, judge *Judge, model Model, opts Options, dump *Dump) {
 	t.Helper()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	variants := voiceVariants()
 
 	out := make([]scored, len(variants))
@@ -1450,7 +1434,7 @@ func corroborateVariants(
 	t.Helper()
 
 	notes := map[string][]string{}
-	panel := corroborate(context.Background(), t, judge, config.DefaultPersona(), personas, samples, notes)
+	panel := corroborate(t.Context(), t, judge, config.DefaultPersona(), personas, samples, notes)
 
 	for i := range results {
 		results[i].notes = append(results[i].notes, notes[contenderLabel(results[i].model, results[i].variant)]...)

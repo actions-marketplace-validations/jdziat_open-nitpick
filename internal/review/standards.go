@@ -7,9 +7,9 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/standards"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/standards"
 )
 
 // What this repository has decided for itself, handed to the reviewer.
@@ -64,6 +64,13 @@ func (s *StandardsRef) Report() standards.Report {
 		return standards.Report{}
 	}
 	return s.report
+}
+
+// NewStandardsRef wraps a measurement a caller already holds, for a harness that
+// has no git checkout to measure. BuildStandards remains the only path that reads
+// a base revision, which is why a review never calls this.
+func NewStandardsRef(report standards.Report) *StandardsRef {
+	return &StandardsRef{report: report}
 }
 
 // forClasses returns the rules a pass should see, or nothing.
@@ -147,7 +154,10 @@ func BuildStandards(ctx context.Context, cfg *config.Config, checkout, base stri
 		Floor:    standards.Floor{MinShare: cfg.Standards.MinShare, MinSites: cfg.Standards.MinSites},
 		Disabled: cfg.Standards.Disabled,
 	}
-	rep := standards.Measure(files, opts)
+	rep, err := standards.MeasureContext(ctx, files, opts)
+	if err != nil {
+		return skip(fmt.Sprintf("measure %s: %v", base, err))
+	}
 
 	st := StandardsStatus{State: StandardsActive, Standards: len(rep.Standards())}
 	for _, r := range rep.Results {
@@ -166,7 +176,7 @@ func BuildStandards(ctx context.Context, cfg *config.Config, checkout, base stri
 // follow its conventions, which is a question nobody has.
 func standardsSkipDir(name string) bool {
 	switch name {
-	case "website", "dist", "public", ".website", "testdata":
+	case "website", "dist", "ui_dist", "public", ".website", "testdata":
 		return true
 	}
 	return false

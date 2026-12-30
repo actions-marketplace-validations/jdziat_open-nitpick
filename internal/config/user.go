@@ -56,6 +56,30 @@ const EnvUserConfig = "NITPICK_USER_CONFIG"
 // EnvNoUserConfig switches the user-level file off for one run.
 const EnvNoUserConfig = "NITPICK_NO_USER_CONFIG"
 
+// UserConfigDir is the directory the user-level file lives in, wherever this run reads one
+// or not. `nitpick login` keeps its credential file beside it, and it must not move when a
+// run is in CI or has the file switched off: the credential is where the person that
+// signed in left it. Empty when there is no home to put one in.
+func UserConfigDir(getenv func(string) string) string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if explicit := strings.TrimSpace(getenv(EnvUserConfig)); explicit != "" {
+		return filepath.Dir(explicit)
+	}
+	if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "nitpick")
+	}
+	home := strings.TrimSpace(getenv("HOME"))
+	if home == "" {
+		var err error
+		if home, err = os.UserHomeDir(); err != nil || strings.TrimSpace(home) == "" {
+			return ""
+		}
+	}
+	return filepath.Join(home, ".config", "nitpick")
+}
+
 // UserConfigPath resolves the user-level configuration file for this run.
 //
 // found is false when no user-level file applies at all, which is a different
@@ -102,12 +126,10 @@ func UserConfigPath(getenv func(string) string) (path string, found bool) {
 
 // inCI reports whether this looks like an automated runner.
 //
-// The two variables are the ones every forge sets and nothing else does. A
-// false negative here means a user-level file is read on a runner that has
-// one, which is the same outcome as NITPICK_USER_CONFIG; a false positive
-// means it is not read locally, which the run reports rather than hides.
+// An automatic fallback to the user file can load a runner account
+// configuration that the job did not select.
 func inCI(getenv func(string) string) bool {
-	for _, name := range []string{"CI", "GITHUB_ACTIONS"} {
+	for _, name := range []string{"CI", "GITHUB_ACTIONS", "TF_BUILD"} {
 		if v, err := strconv.ParseBool(strings.TrimSpace(getenv(name))); err == nil && v {
 			return true
 		}
@@ -218,8 +240,13 @@ func (c *Config) overlay(user, repo []byte, trusted bool, userPath, repoPath str
 	}
 	unknown = append(unknown, render(ignored, repoPath, rendered)...)
 
-	if len(userKeys) > 0 && repoNode != nil {
-		overridden = intersect(userKeys, keyPaths(repoNode))
+	c.recordExplicit(userKeys)
+	if repoNode != nil {
+		repoKeys := keyPaths(repoNode)
+		c.recordExplicit(repoKeys)
+		if len(userKeys) > 0 {
+			overridden = intersect(userKeys, repoKeys)
+		}
 	}
 	return dropped, userKeys, overridden, unknown, nil
 }
@@ -252,15 +279,33 @@ func documentNode(data []byte) (*yaml.Node, error) {
 // element, so "review.ignore" is the thing the file supplied.
 func keyPaths(root *yaml.Node) []string {
 	var out []string
+	seen := map[*yaml.Node]bool{}
 
 	var walk func(n *yaml.Node, prefix string)
 	walk = func(n *yaml.Node, prefix string) {
 		n = resolveNode(n)
-		if n == nil || n.Kind != yaml.MappingNode {
+		if n == nil || n.Kind != yaml.MappingNode || seen[n] {
 			return
 		}
+		seen[n] = true
+		defer delete(seen, n)
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			key, value := n.Content[i].Value, resolveNode(n.Content[i+1])
+			keyNode, value := n.Content[i], resolveNode(n.Content[i+1])
+			if keyNode.Tag == "!!merge" || keyNode.Value == "<<" {
+				if value == nil {
+					continue
+				}
+				switch value.Kind {
+				case yaml.MappingNode:
+					walk(value, prefix)
+				case yaml.SequenceNode:
+					for _, item := range value.Content {
+						walk(item, prefix)
+					}
+				}
+				continue
+			}
+			key := keyNode.Value
 			path := key
 			if prefix != "" {
 				path = prefix + "." + key

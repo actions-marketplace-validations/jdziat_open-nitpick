@@ -16,14 +16,15 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/review"
 )
 
 // Finding is one analyzer result, before normalization into a review finding.
@@ -154,7 +155,7 @@ func New(repoRoot string, cfg *config.Config, log *slog.Logger) *Set {
 	return &Set{repoRoot: repoRoot, cfg: cfg, log: log, runners: selected}
 }
 
-// builtins lists the analyzers shipped with open-nitpick, each holding its
+// builtins lists the analyzers shipped with nitpick, each holding its
 // operator-supplied configuration already resolved against repoRoot.
 //
 // Resolution happens once, here, rather than per Run: whether a configuration is
@@ -284,16 +285,21 @@ func (s *Set) Run(ctx context.Context, files diff.Files) ([]review.Finding, erro
 		return nil, nil
 	}
 
-	paths, rejected := safePaths(reviewablePaths(s.cfg, files))
-	for _, p := range rejected {
-		// A path an analyzer would read as a flag. Reported rather than
-		// silently dropped, since it is more likely an attack than an
-		// accident: in the log, and in the report as a file no analyzer
-		// saw, so the review carries the gap and not just the process.
-		s.log.Warn("skipping path that would be parsed as an analyzer flag", "path", p)
+	root, err := os.OpenRoot(s.repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open analyzer checkout: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	paths, rejected := checkoutPaths(root, reviewablePaths(s.cfg, files))
+	lockfilePaths, rejectedLockfiles := checkoutPaths(root, lockfileChangedPaths(files))
+	rejected = slices.Concat(rejected, rejectedLockfiles)
+	slices.Sort(rejected)
+	for _, p := range slices.Compact(rejected) {
+		s.log.Warn("skipping unsafe analyzer input path", "path", p)
 		s.uncover([]review.LinterUncovered{{Linter: "analyzers", Path: p, Reason: review.UncoveredNotSelected}})
 	}
-	if len(paths) == 0 {
+	s.uncover(s.binaryUncovered(ctx, files))
+	if len(paths) == 0 && len(lockfilePaths) == 0 {
 		return nil, nil
 	}
 
@@ -305,7 +311,13 @@ func (s *Set) Run(ctx context.Context, files diff.Files) ([]review.Finding, erro
 	)
 
 	for _, r := range s.runners {
-		if err := r.Detect(ctx, s.repoRoot, paths); err != nil {
+		runnerPaths := paths
+		if r.Name() == "osv-scanner" {
+			// Lockfiles such as package-lock.json and Cargo.lock are in DefaultIgnore
+			// for model reviews, so hand osv-scanner all changed non-binary files.
+			runnerPaths = lockfilePaths
+		}
+		if err := r.Detect(ctx, s.repoRoot, runnerPaths); err != nil {
 			// The runner's OWN reason, never a reconstruction. What was here
 			// sniffed the runner's state string for "not configured" and
 			// replaced everything else with a guess between a missing binary
@@ -351,7 +363,7 @@ func (s *Set) Run(ctx context.Context, files diff.Files) ([]review.Finding, erro
 				// analyzed package to excuse one, so every withheld Go file is
 				// named. A change this analyzer has no stake in still
 				// produces nothing, because notSelected filters on extension.
-				s.uncover(s.coverage(ctx, r, paths, files))
+				s.uncover(s.coverage(ctx, r, runnerPaths, files))
 				continue
 			}
 
@@ -368,7 +380,7 @@ func (s *Set) Run(ctx context.Context, files diff.Files) ([]review.Finding, erro
 		}
 
 		wg.Add(1)
-		go func(r Runner) {
+		go func(r Runner, targets []string) {
 			defer wg.Done()
 
 			runCtx := ctx
@@ -378,7 +390,7 @@ func (s *Set) Run(ctx context.Context, files diff.Files) ([]review.Finding, erro
 				defer cancel()
 			}
 
-			found, err := r.Run(runCtx, s.repoRoot, paths)
+			found, err := r.Run(runCtx, s.repoRoot, targets)
 
 			// Asked whether or not the analyzer found anything, since an
 			// analyzer silent about a file it never read is the state this
@@ -389,7 +401,7 @@ func (s *Set) Run(ctx context.Context, files diff.Files) ([]review.Finding, erro
 			// serializes every analyzer's result tail.
 			var gaps []review.LinterUncovered
 			if err == nil {
-				gaps = s.coverage(ctx, r, paths, files)
+				gaps = s.coverage(ctx, r, targets, files)
 			}
 
 			mu.Lock()
@@ -416,7 +428,7 @@ func (s *Set) Run(ctx context.Context, files diff.Files) ([]review.Finding, erro
 				f.Rule = prefixRule(r.Name(), f.Rule)
 				all = append(all, f)
 			}
-		}(r)
+		}(r, runnerPaths)
 	}
 
 	wg.Wait()
@@ -466,9 +478,19 @@ func (s *Set) normalize(found []Finding, files diff.Files) []review.Finding {
 		// A pull request review should discuss what the pull request did.
 		// Pre-existing lint debt on untouched lines is somebody else's problem
 		// and reporting it is the fastest way to get the bot switched off.
+		// Lockfile advisories from osv-scanner lack a SARIF line region and
+		// default to line 1; anchor them to the lockfile's first changed line
+		// so PR dependency bumps do not discard them as unchanged.
 		if s.cfg.Linters.OnlyChangedLines && !file.IsChangedLine(f.Line) {
-			s.discard(f, review.DiscardUnchangedLine)
-			continue
+			if f.Line == 1 && (review.IsAdvisoryRule(f.Rule) || strings.HasPrefix(strings.ToLower(f.Rule), "osv-scanner(")) {
+				if changed := file.ChangedLines(); len(changed) > 0 {
+					f.Line = changed[0]
+				}
+			}
+			if !file.IsChangedLine(f.Line) {
+				s.discard(f, review.DiscardUnchangedLine)
+				continue
+			}
 		}
 		if _, ok := file.Position(f.Line); !ok {
 			s.discard(f, review.DiscardUnanchorable)
@@ -652,7 +674,9 @@ func classForRule(rule string) config.Class {
 	case strings.Contains(r, "gosec"), strings.Contains(r, "semgrep"),
 		strings.Contains(r, "gitleaks"), strings.Contains(r, "security"),
 		strings.Contains(r, "bandit"), strings.Contains(r, "injection"),
-		strings.Contains(r, "crypto"):
+		strings.Contains(r, "crypto"), strings.Contains(r, "checkov"),
+		strings.Contains(r, "zizmor"), strings.Contains(r, "brakeman"),
+		strings.Contains(r, "osv-scanner"):
 		return config.ClassSecurity
 
 	case strings.Contains(r, "race"), strings.Contains(r, "concurren"),
@@ -678,13 +702,49 @@ func classForRule(rule string) config.Class {
 	case strings.Contains(r, "lll"), strings.Contains(r, "gofmt"),
 		strings.Contains(r, "goimports"), strings.Contains(r, "revive"),
 		strings.Contains(r, "stylecheck"), strings.Contains(r, "misspell"),
-		strings.Contains(r, "godot"), strings.Contains(r, "whitespace"):
+		strings.Contains(r, "godot"), strings.Contains(r, "whitespace"),
+		strings.Contains(r, "style/"), strings.Contains(r, "layout/"),
+		strings.Contains(r, "metrics/"), strings.Contains(r, "naming/"):
 		return config.ClassStyle
 	}
 
 	// An unrecognized linter is far more likely to be reporting a real defect
 	// than a style preference, and correctness is published at every level.
 	return config.ClassCorrectness
+}
+
+// pathReader is a runner that can say whether it reads a file by its name or extension, which is
+// not the same as whether it would run: semgrep takes whatever it is given and reads no picture.
+type pathReader interface {
+	Reads(path string) bool
+}
+
+// binaryUncovered names the files git marks binary that a runner able to run would otherwise have
+// read. reviewablePaths drops every binary file, so a .go file a .gitattributes line marks binary
+// reached no analyzer while the roster said the analyzer ran, and nothing else in the report
+// mentioned it (#428). Detect is asked about the one file so a runner that would not have run
+// anyway (no binary, not configured) keeps its own reason in the roster and is not named twice.
+func (s *Set) binaryUncovered(ctx context.Context, files diff.Files) []review.LinterUncovered {
+	var binary []string
+	for _, f := range files {
+		if f.Binary && f.Kind != diff.ChangeDeleted && !s.cfg.Ignored(f.Path) {
+			binary = append(binary, f.Path)
+		}
+	}
+	binary, _ = safePaths(binary)
+
+	var out []review.LinterUncovered
+	for _, p := range binary {
+		for _, r := range s.runners {
+			reads, ok := r.(pathReader)
+			if !ok || !reads.Reads(p) || r.Detect(ctx, s.repoRoot, []string{p}) != nil {
+				continue
+			}
+			out = append(out, review.LinterUncovered{Linter: r.Name(), Path: p, Reason: review.UncoveredBinary})
+			break
+		}
+	}
+	return out
 }
 
 // reviewablePaths returns the changed, non-ignored files worth analyzing.
@@ -701,6 +761,20 @@ func reviewablePaths(cfg *config.Config, files diff.Files) []string {
 		out = append(out, f.Path)
 	}
 
+	return out
+}
+
+// lockfileChangedPaths returns non-binary, non-deleted changed files without
+// applying review.ignore so dependency scanners still inspect lockfiles that
+// DefaultIgnore withholds from model prompts.
+func lockfileChangedPaths(files diff.Files) []string {
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		if f.Binary || f.Kind == diff.ChangeDeleted || len(f.ChangedLines()) == 0 {
+			continue
+		}
+		out = append(out, f.Path)
+	}
 	return out
 }
 
@@ -737,6 +811,9 @@ func resolveBinary(name, repoRoot string) (string, error) {
 		return "", err
 	}
 
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("%s: %w", name, exec.ErrDot)
+	}
 	if repoRoot == "" {
 		return path, nil
 	}
@@ -749,17 +826,22 @@ func resolveBinary(name, repoRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// EvalSymlinks so a link on PATH cannot point back into the repository.
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = resolved
+	// Check both the link path and its symlink target against the checkout so
+	// neither can reside inside the repository, then return the link path so
+	// multicall shims (such as cargo symlinked to rustup) keep their argv[0].
+	resolved := abs
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		resolved = r
 	}
 	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolvedRoot
 	}
 
-	if rel, err := filepath.Rel(root, abs); err == nil &&
-		!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".." {
-		return "", fmt.Errorf("%s resolves to %s inside the repository under review; refusing to execute it", name, abs)
+	for _, candidate := range []string{abs, resolved} {
+		if rel, err := filepath.Rel(root, candidate); err == nil &&
+			!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".." {
+			return "", fmt.Errorf("%s resolves to %s inside the repository under review; refusing to execute it", name, candidate)
+		}
 	}
 
 	return abs, nil
@@ -779,33 +861,144 @@ func safePaths(paths []string) (kept, rejected []string) {
 	return kept, rejected
 }
 
-// analyzerEnv returns this process's environment with set applied and unset
-// removed, for analyzers whose behaviour an environment variable can change.
-//
-// A nil result means "inherit unchanged", which is what exec does with a nil
-// Cmd.Env; callers that need no adjustment pass nil directly.
-func analyzerEnv(set map[string]string, unset ...string) []string {
-	drop := map[string]bool{}
+func checkoutPaths(root *os.Root, paths []string) (kept, rejected []string) {
+	paths, rejected = safePaths(paths)
+	for _, p := range paths {
+		if regularCheckoutPath(root, filepath.FromSlash(p)) {
+			kept = append(kept, p)
+		} else {
+			rejected = append(rejected, p)
+		}
+	}
+	return kept, rejected
+}
+
+func regularCheckoutPath(root *os.Root, path string) bool {
+	if !filepath.IsLocal(path) {
+		return false
+	}
+	info, err := root.Stat(path)
+	if err == nil {
+		return info.Mode().IsRegular()
+	}
+	// Missing paths still reach the runner for its own coverage diagnostics.
+	// A dangling link is not a missing checkout entry.
+	if errors.Is(err, os.ErrNotExist) {
+		_, err = root.Lstat(path)
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return false
+}
+
+type analyzerEnvOptions struct {
+	set   map[string]string
+	unset []string
+}
+
+func analyzerEnvForRepo(repoRoot string, set map[string]string, unset ...string) []string {
+	drop := make(map[string]bool, len(set)+len(unset))
 	for _, k := range unset {
-		drop[k] = true
+		drop[envKey(k)] = true
 	}
 	for k := range set {
-		drop[k] = true
+		drop[envKey(k)] = true
 	}
 
-	env := make([]string, 0, len(os.Environ())+len(set))
-	for _, kv := range os.Environ() {
-		name, _, ok := strings.Cut(kv, "=")
-		if ok && drop[name] {
-			continue
+	env := make([]string, 0)
+	appendVar := func(name, value string) {
+		if envKey(name) == "PATH" {
+			value = cleanAnalyzerPath(repoRoot, value)
 		}
-		env = append(env, kv)
+		env = append(env, name+"="+value)
 	}
-	for k, v := range set {
-		env = append(env, k+"="+v)
+	for _, kv := range os.Environ() {
+		name, value, ok := strings.Cut(kv, "=")
+		if ok && !drop[envKey(name)] && !sensitiveAnalyzerEnv(name) {
+			appendVar(name, value)
+		}
 	}
-
+	for name, value := range set {
+		appendVar(name, value)
+	}
 	return env
+}
+
+func envKey(name string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(name)
+	}
+	return name
+}
+
+func sensitiveAnalyzerEnv(name string) bool {
+	name = strings.ToUpper(name)
+	switch name {
+	case "GOOGLE_APPLICATION_CREDENTIALS", "KUBECONFIG":
+		return true
+	}
+	for _, prefix := range []string{"NITPICK_", "ACTIONS_ID_TOKEN_REQUEST_", "ACTIONS_RUNTIME_", "AWS_", "OPENAI_", "ANTHROPIC_", "OPENROUTER_", "GEMINI_", "AZURE_"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	for _, suffix := range []string{"_TOKEN", "_API_KEY", "_SECRET", "_SECRET_KEY", "_PASSWORD", "_PRIVATE_KEY"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanAnalyzerPath(repoRoot, path string) string {
+	var roots []string
+	if repoRoot != "" {
+		root, err := filepath.Abs(repoRoot)
+		if err != nil {
+			return ""
+		}
+		roots = pathIdentities(root)
+	}
+	var kept []string
+	for _, entry := range filepath.SplitList(path) {
+		if filepath.IsAbs(entry) && !pathInsideRoots(roots, pathIdentities(entry)) {
+			kept = append(kept, entry)
+		}
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
+}
+
+func pathIdentities(path string) []string {
+	paths := []string{filepath.Clean(path)}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		paths = append(paths, resolved)
+	}
+	return paths
+}
+
+func pathInsideRoots(roots, paths []string) bool {
+	for _, root := range roots {
+		for _, path := range paths {
+			if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func analyzerCommand(ctx context.Context, repoRoot, workDir, name string, env *analyzerEnvOptions, args ...string) (*exec.Cmd, error) {
+	bin, err := resolveBinary(name, repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if env == nil {
+		env = &analyzerEnvOptions{}
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = workDir
+	cmd.Env = analyzerEnvForRepo(repoRoot, env.set, env.unset...)
+	cmd.WaitDelay = 5 * time.Second
+	return cmd, nil
 }
 
 // oneLine collapses text onto a single line, for a status a human reads.
@@ -826,7 +1019,7 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 // An exit of ZERO with no output is caught downstream by decodeJSON, which
 // requires a payload.
 //
-// env replaces the whole environment when non-nil; see analyzerEnv.
+// env supplies explicit overrides to the sanitized child environment.
 //
 // repoRoot and workDir are separate arguments because they stopped being the
 // same thing: golangci-lint is invoked inside the module that owns the changed
@@ -834,22 +1027,11 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 // anchored to the CHECKOUT, since the whole checkout is what the change wrote,
 // keyed on the working directory instead, a binary the pull request added at
 // <repo>/tools would be refused for a root module and accepted for a nested one.
-func runCommand(ctx context.Context, repoRoot, workDir, name string, env []string, args ...string) ([]byte, int, error) {
-	// Resolve against PATH and refuse anything inside the tree under review.
-	bin, err := resolveBinary(name, repoRoot)
+func runCommand(ctx context.Context, repoRoot, workDir, name string, env *analyzerEnvOptions, args ...string) ([]byte, int, error) {
+	cmd, err := analyzerCommand(ctx, repoRoot, workDir, name, env, args...)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%s: %w", name, err)
+		return nil, 0, err
 	}
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Dir = workDir
-	cmd.Env = env
-
-	// CommandContext kills the analyzer on cancellation; WaitDelay bounds
-	// how long Run then waits for its pipes to close before giving up on
-	// them. It kills no process group: a child the analyzer spawned can
-	// outlive the review, and that is not handled here.
-	cmd.WaitDelay = 5 * time.Second
 
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout

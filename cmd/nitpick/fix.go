@@ -2,19 +2,26 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
 	"strings"
+	"unicode"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/converse"
-	"github.com/jdziat/open-nitpick/internal/fix"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/autofix"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/converse"
+	"github.com/nitpick-oss/nitpick/internal/fix"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/md"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
-// Applying a finding, on `@open-nitpick fix`.
+// Applying a finding, on `@nitpick-review fix`.
 //
 // This is the one command that writes to the repository, so it refuses more
 // than the others and says why rather than going quiet. A question answered to
@@ -22,7 +29,7 @@ import (
 // something else.
 
 // runFix applies one finding, or every published finding under `fix all`.
-func runFix(ctx context.Context, gh *vcs.GitHub, cfg *config.Config, ref vcs.Ref, ev *converse.Event, all bool, log *slog.Logger) error {
+func runFix(ctx context.Context, gh *vcs.GitHub, cfg *config.Config, ref vcs.Ref, ev *converse.Event, all bool, log *slog.Logger) (runErr error) {
 	// The association gate the other commands use has already run. This is
 	// the narrower one: it refuses "none" whatever the config says, because
 	// opening a write to everyone is not a decision an operator makes on
@@ -56,41 +63,53 @@ func runFix(ctx context.Context, gh *vcs.GitHub, cfg *config.Config, ref vcs.Ref
 		return err
 	}
 
-	// Before the model call, not only at the write. ProposeChange refuses a
-	// fork too, but by then the credit is spent reading code from outside
-	// this repository.
-	if pr.HeadRepo == "" || pr.BaseRepo == "" || pr.HeadRepo != pr.BaseRepo {
+	if why := autofixRefusal(pr); why != "" {
 		return reply(ctx, gh, ref, ev, fmt.Sprintf(
-			"@%s I do not apply findings on a pull request from a fork.", ev.Author))
+			"@%s I did not apply findings because %s.", ev.Author, why))
 	}
 
-	findings, err := gatherFindings(ctx, gh, ref, ev, all)
+	findings, leftOut, err := gatherFindings(ctx, gh, ref, ev, all)
 	if err != nil {
 		return err
 	}
+	note := unsettledNote(findings, leftOut)
 	if len(findings) == 0 {
 		return reply(ctx, gh, ref, ev, fmt.Sprintf(
-			"@%s I could not find a published finding to apply here.", ev.Author))
+			"@%s I could not find a published finding to apply here.%s", ev.Author, note))
 	}
 
 	// Every file is read at the revision the proposal will be parented on, so
 	// what the model saw and what the commit is written over are the same
 	// tree. See vcs.ErrHeadMoved.
 	files := map[string]string{}
+	maxBytes := autofix.DefaultGuards().MaxFileBytes
+	// Cache failed reads too, so several findings on one large file cost only one fetch.
+	attempted := map[string]bool{}
+	eligible := findings[:0]
 	for _, f := range findings {
-		if _, done := files[f.Path]; done {
+		if !fixPathAllowed(f.Path) {
 			continue
 		}
-		content, err := gh.FileContent(ctx, ref.At(pr.HeadSHA), f.Path)
-		if err != nil {
-			log.Warn("could not read a file the finding names", "path", f.Path, "error", err)
-			continue
+		if !attempted[f.Path] {
+			attempted[f.Path] = true
+			content, err := gh.FileContent(ctx, ref.At(pr.HeadSHA), f.Path)
+			switch {
+			case err != nil:
+				log.Warn("could not read a file the finding names", "path", f.Path, "error", err)
+			case len(content) > maxBytes:
+				log.Warn("file exceeds the fix read limit", "path", f.Path, "bytes", len(content), "limit", maxBytes)
+			default:
+				files[f.Path] = string(content)
+			}
 		}
-		files[f.Path] = string(content)
+		if _, ok := files[f.Path]; ok {
+			eligible = append(eligible, f)
+		}
 	}
-	if len(files) == 0 {
+	findings = eligible
+	if len(findings) == 0 {
 		return reply(ctx, gh, ref, ev, fmt.Sprintf(
-			"@%s I could not read the files those findings name.", ev.Author))
+			"@%s the files those findings name are not eligible for a fix or could not be read.", ev.Author))
 	}
 
 	client, err := llm.BuildContext(ctx, spec)
@@ -100,9 +119,25 @@ func runFix(ctx context.Context, gh *vcs.GitHub, cfg *config.Config, ref vcs.Ref
 	// A client built outside Roles gets no logger otherwise, and a fix that
 	// spent two minutes being rate limited would say only that it was slow.
 	client.SetLogger(log)
+	if err := attachClientTracer(client, cfg.Observability, log); err != nil {
+		return err
+	}
+	var usage engineeringUsage
+	usage.reset()
+	usage.attach(&llm.Roles{Review: client})
+	defer func() {
+		// The receipt is diagnostics on stderr; a closed stderr must not turn
+		// a fix that was already proposed into a failed run.
+		if err := json.NewEncoder(os.Stderr).Encode(struct {
+			Event string    `json:"event"`
+			Usage usageJSON `json:"usage"`
+		}{Event: "fix_usage", Usage: usageForJSON(usage.calls())}); err != nil {
+			log.Warn("could not write the fix usage receipt", "error", err)
+		}
+	}()
 
 	req := fix.Request{Findings: findings, Files: files}
-	res, err := fix.Apply(ctx, client, req)
+	res, err := fix.Apply(llm.WithCallRole(ctx, "fix"), client, req)
 	if err != nil {
 		return err
 	}
@@ -121,12 +156,22 @@ func runFix(ctx context.Context, gh *vcs.GitHub, cfg *config.Config, ref vcs.Ref
 	if !ok {
 		return reply(ctx, gh, ref, ev, fmt.Sprintf("@%s I did not change anything.", ev.Author))
 	}
+	checkRef := ref
+	checkRef.Head = pr.HeadSHA
+	checkBody, allowed := checkFix(ctx, gh, checkRef, cfg.Execution, proposal.Edits)
+	if !allowed {
+		return reply(ctx, gh, ref, ev, fmt.Sprintf("@%s I did not publish the fix because the required selected checks did not pass.%s", ev.Author, checkBody))
+	}
+	if cfg.Execution.Enabled {
+		proposal.Body = fix.BodyWithChecks(req, res, pr.HeadSHA, ev.Author, ref.Number, checkBody)
+		proposal.Message = proposal.Title + "\n\n" + proposal.Body
+	}
 
 	change, err := gh.ProposeChange(ctx, ref, proposal)
 	switch {
 	case errors.Is(err, vcs.ErrRefExists):
 		return reply(ctx, gh, ref, ev, fmt.Sprintf(
-			"@%s I have already opened `%s` for this. Nothing new was written.", ev.Author, branch))
+			"@%s I have already opened %s for this. Nothing new was written.", ev.Author, md.Code(branch)))
 	case errors.Is(err, vcs.ErrHeadMoved):
 		return reply(ctx, gh, ref, ev, fmt.Sprintf(
 			"@%s this pull request moved while I was writing, so I stopped rather than revert the push. Ask again.", ev.Author))
@@ -162,36 +207,39 @@ func runFix(ctx context.Context, gh *vcs.GitHub, cfg *config.Config, ref vcs.Ref
 	}
 
 	log.Info("proposed a fix", "branch", change.Branch, "pull_request", change.Number)
+	if cfg.Execution.Enabled {
+		return reply(ctx, gh, ref, ev, fmt.Sprintf("@%s I opened %s as a draft with selected check results in its description.%s", ev.Author, change.URL, note))
+	}
 	return reply(ctx, gh, ref, ev, fmt.Sprintf(
-		"@%s I opened %s as a draft. It was never compiled or tested: its own checks are the verification.",
-		ev.Author, change.URL))
+		"@%s I opened %s as a draft. It was never compiled or tested: its own checks are the verification.%s",
+		ev.Author, change.URL, note))
+}
+
+func fixPathAllowed(p string) bool {
+	return fs.ValidPath(p) && p != "." && !strings.ContainsAny(p, "\\`") &&
+		strings.IndexFunc(p, unicode.IsControl) < 0 && !vcs.DeniedPath(p)
 }
 
 // gatherFindings reads the findings to apply off the pull request.
-func gatherFindings(ctx context.Context, gh *vcs.GitHub, ref vcs.Ref, ev *converse.Event, all bool) ([]fix.Finding, error) {
+//
+// leftOut counts the findings a bulk request did not apply because no check settled
+// them. A person asking for one finding by name gets it, with a note.
+func gatherFindings(ctx context.Context, gh *vcs.GitHub, ref vcs.Ref, ev *converse.Event, all bool) (findings []fix.Finding, leftOut int, err error) {
 	if all {
 		prior, err := gh.PriorReview(ctx, ref)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		out := make([]fix.Finding, 0, len(prior.Comments))
-		for _, c := range prior.Comments {
-			if c.Path == "" || c.Line == 0 {
-				// The forge no longer places it on the diff, so there is no
-				// anchor to apply it at.
-				continue
-			}
-			out = append(out, fix.Finding{Path: c.Path, Line: c.Line, Body: c.Body, Fingerprint: c.Fingerprint})
-		}
-		return out, nil
+		findings, leftOut = findingsToApply(prior.Comments)
+		return findings, leftOut, nil
 	}
 
 	if !ev.Inline {
-		return nil, nil
+		return nil, 0, nil
 	}
 	thread, err := gh.ThreadComments(ctx, ref, ev.RootID)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, c := range thread {
 		if !c.Own || !strings.Contains(c.Body, gh.Bot) {
@@ -204,9 +252,47 @@ func gatherFindings(ctx context.Context, gh *vcs.GitHub, ref vcs.Ref, ev *conver
 		return []fix.Finding{{
 			Path: ev.Path, Line: ev.Line, Body: c.Body,
 			Fingerprint: vcs.FingerprintOf(c.Body),
-		}}, nil
+		}}, 0, nil
 	}
-	return nil, nil
+	return nil, 0, nil
+}
+
+// findingsToApply is the findings a request for all of them applies. A comment the forge
+// no longer places on the diff has no anchor. One that says no check settled it is left
+// out and counted: nobody confirmed it, and a bulk write over every comment should not
+// include what the reviewer itself could not stand behind.
+func findingsToApply(comments []vcs.PriorComment) (out []fix.Finding, leftOut int) {
+	for _, c := range comments {
+		if c.Path == "" || c.Line == 0 {
+			continue
+		}
+		if strings.Contains(c.Body, review.NotSettled) {
+			leftOut++
+			continue
+		}
+		out = append(out, fix.Finding{Path: c.Path, Line: c.Line, Body: c.Body, Fingerprint: c.Fingerprint})
+	}
+	return out, leftOut
+}
+
+// unsettledNote is what a reply adds when findings were left out of a bulk request, or
+// the one finding asked for was not settled by any check. It is empty otherwise.
+func unsettledNote(findings []fix.Finding, leftOut int) string {
+	switch {
+	case leftOut == 1:
+		return " I left out 1 finding that no check settled. Ask on its own thread to apply it anyway."
+	case leftOut > 1:
+		return fmt.Sprintf(" I left out %d findings that no check settled. Ask on a finding's own thread to apply it anyway.", leftOut)
+	}
+	for _, f := range findings {
+		switch {
+		case review.PartialConfirmation(f.Body):
+			return " Note that an expert confirmed this finding against part of the evidence only, so check the callers it did not see."
+		case strings.Contains(f.Body, review.NotSettled):
+			return " Note that no check settled this finding."
+		}
+	}
+	return ""
 }
 
 // fingerprintFor names the branch: one finding by its own fingerprint, a whole
@@ -226,7 +312,7 @@ func skippedNote(res fix.Result) string {
 	var b strings.Builder
 	b.WriteString("Reasons:")
 	for path, why := range res.Skipped {
-		fmt.Fprintf(&b, "\n- `%s`: %s", path, why)
+		fmt.Fprintf(&b, "\n- %s: %s", md.Code(path), md.Literal(why))
 	}
 	return b.String()
 }

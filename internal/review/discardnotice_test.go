@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jdziat/open-nitpick/internal/bundle"
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/diff"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/bundle"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/diff"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // discards is the ledger of a run where an analyzer produced six findings and
@@ -46,6 +46,7 @@ func TestDiscardedAnalyzerFindingsArePublishedOnThePullRequest(t *testing.T) {
 	}
 
 	for _, want := range []string{
+		"zz_generated.go",
 		string(DiscardNotInChange),
 		string(DiscardUnchangedLine),
 		string(DiscardUnanchorable),
@@ -144,8 +145,13 @@ func TestADiscardedPathCannotLeaveItsBullet(t *testing.T) {
 
 	published := renderSummary(report, nil)
 
-	if strings.Contains(published, "<img") {
+	// The path is shown, inside a code span, where GitHub shows it as text. What must not exist
+	// is the same markup outside one.
+	if strings.Contains(outsideCodeSpans(published), "<img") || strings.Count(outsideCodeSpans(published), "</details>") != strings.Count(outsideCodeSpans(published), "<details>") {
 		t.Errorf("raw HTML from the analyzer's path reached the published comment:\n%s", published)
+	}
+	if !strings.Contains(published, "<img src=x onerror=alert(1)>") {
+		t.Errorf("the path was not shown to the reader:\n%s", published)
 	}
 	for _, line := range strings.Split(published, "\n") {
 		if strings.Contains(line, "zz.go") && !strings.HasPrefix(strings.TrimSpace(line), "-") {
@@ -356,8 +362,11 @@ func TestAnUncoveredPathCannotLeaveItsBullet(t *testing.T) {
 
 	published := renderSummary(report, nil)
 
-	if strings.Contains(published, "<img") {
+	if strings.Contains(outsideCodeSpans(published), "<img") || strings.Count(outsideCodeSpans(published), "</details>") != strings.Count(outsideCodeSpans(published), "<details>") {
 		t.Errorf("raw HTML from a path reached the published comment:\n%s", published)
+	}
+	if !strings.Contains(published, "<img src=x onerror=alert(1)>") {
+		t.Errorf("the path was not shown to the reader:\n%s", published)
 	}
 	for _, line := range strings.Split(published, "\n") {
 		if strings.Contains(line, "zz.go") && !strings.HasPrefix(strings.TrimSpace(line), "-") {
@@ -526,7 +535,7 @@ func TestTheUncoveredListIsBoundedPerReason(t *testing.T) {
 		t.Errorf("the bulk reason pushed the single build-excluded file out of the notice:\n%s", published)
 	}
 	// And the headline counts what was there, not what was printed.
-	if !strings.Contains(published, fmt.Sprintf("%d file(s)", vendored+1)) {
+	if !strings.Contains(published, fmt.Sprintf("%d files not fully covered", vendored+1)) {
 		t.Errorf("the collapsed heading reports the truncated count rather than the real one:\n%s", published)
 	}
 }
@@ -537,7 +546,7 @@ func TestTheUncoveredListIsBoundedPerReason(t *testing.T) {
 // When every changed file is set aside there are no batches to send, so the
 // engine returns before any model or analyzer is asked anything and the
 // summary renders empty, at which point the forge publishes its own default
-// body, "open-nitpick found nothing to comment on", for a change nothing read.
+// body, "nitpick found nothing to comment on", for a change nothing read.
 // One file under vendor/ reaches it, and vendored code is compiled into the
 // binary.
 func TestAChangeNothingReviewedSaysSoRatherThanReadingClean(t *testing.T) {
@@ -557,7 +566,7 @@ func TestAChangeNothingReviewedSaysSoRatherThanReadingClean(t *testing.T) {
 	}
 	// Counted rather than named: `go mod vendor` is hundreds of files, and the
 	// reader owns the ignore list that produced them.
-	if !strings.Contains(published, bundle.ReasonIgnored+": 2 file(s)") {
+	if !strings.Contains(published, bundle.ReasonIgnored+": 2 files") {
 		t.Errorf("the notice does not say how much was set aside, or why:\n%s", published)
 	}
 	if strings.Contains(published, "evil.go") {

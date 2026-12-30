@@ -1,11 +1,13 @@
-# open-nitpick against Incumbent
+# nitpick against Incumbent
 
-!!! note "What Incumbent names in these tables"
+!!! note "Historical Incumbent comparison vs. current Martian benchmarks"
 
-    "Incumbent" is the hosted reviewer these tables measure against. What
-    matters for reading the numbers is the methodology, not which product it
-    is: the corpora are this project's own, the runs are dated, and every
-    instrument bug found so far is in [Findings](findings.md).
+    This page records the dated September 2026 capability comparison and
+    judge-free synthetic-corpus runs against "Incumbent" (a hosted reviewer's
+    CLI). For current multi-PR real-repository benchmarks across all four
+    review modes (`fast-review`, `review`, `deep-review`, `swarm-review`) and
+    `mira 0.11.1` on the Martian offline corpus and Holdout #3, see the
+    top summary in [Findings](findings.md).
 
 A capability comparison and a measured one, kept apart because they are
 different kinds of claim. The capability table is what each product does; the
@@ -18,7 +20,7 @@ because it could not be run here.
 
 ## Capabilities
 
-| capability | Incumbent | open-nitpick |
+| capability | Incumbent | nitpick |
 |---|---|---|
 | Runs where | hosted; self-hosted on an enterprise plan | anywhere: GitHub Action, any CI, a laptop, offline against a checkout |
 | Model | theirs, undisclosed | any of 18 providers, any OpenRouter model, any OpenAI-compatible endpoint, local models; different models per role |
@@ -28,13 +30,14 @@ because it could not be run here.
 | Forges | GitHub, GitLab, Bitbucket, Azure DevOps | GitHub, local |
 | Incremental review on push | yes | yes; fingerprints withhold findings already posted, files unchanged since the last review are not re-read, force push falls back to full |
 | Static analyzers | ~50 tools, auto-selected | 33 tools, auto-detected when installed, every one isolated from the tree; see [Analyzers](analyzers.md) |
-| Repository context | indexes the repository | attaches the definitions a changed line uses: Go (types and methods), TypeScript (aliases, barrels), Python (package re-exports), Ruby (Rails autoload), Rust, Java, Kotlin, C/C++; and the untouched callers of what a change redefines, with the constants they pass: Go, Python, TypeScript |
+| Repository context | indexes the repository | attaches the definitions a changed line uses and the untouched callers of what a change redefines, with the constants they pass: Go, TypeScript, Python, Ruby, Rust, Java, Kotlin, C/C++ |
 | Disclosure | summary and walkthrough | every file not reviewed, every analyzer that did not run, every finding an analyzer produced and the review discarded, every part of the change an analyzer did not cover, every finding a domain expert overruled |
-| Chat, `@mention` commands | yes | yes; `@open-nitpick review` resumes, `@open-nitpick restart-review` starts fresh, `@open-nitpick resolve` closes a thread, anything else is a question answered in it. Bounded by `review.respond.from`, which defaults to owner, member and collaborator, and by `max_per_pull_request` |
-| Learnings from human feedback | yes | no |
+| Chat, `@mention` commands | yes | yes; `@nitpick-review review` resumes, `@nitpick-review restart-review` starts fresh, `@nitpick-review resolve` closes a thread, anything else is a question answered in it. Bounded by `review.respond.from`, which defaults to owner, member and collaborator, and by `max_per_pull_request` |
+| Learnings from human feedback | yes, learned automatically from past comments | opt-in `review.learnings`; a reply under a finding (`@nitpick-review learn convention <reason>`) drafts one entry and a person's `learn accept <hash>` opens a draft pull request that adds it, or the same through `nitpick learn draft` and `accept`; an entry is active only when a person merges that pull request, so nothing is learned without a person approving it, and nothing is inferred from a reply nobody classified |
+| Comment contents | category, effort label, proposed fix as a diff, committable suggestion, prompt for an agent; several carry the shell script run to check the finding | severity, class, title, consequence, a suggested change (one click to apply when validated) and the model that found it; the agent prompt is opt-in, `review.agent_prompt` |
 | Multi-line committable suggestions | yes | yes, up to 40 lines within one hunk, and only when the lines it would replace match the diff; a range that fails either check is published as a described change rather than a wrong one-click apply |
 | Sequence diagrams, docstring generation, issue creation | yes | no |
-| Measurement | vendor benchmark | a corpus, a judge-free harness, and a findings document that records its own mistakes |
+| Measurement | vendor benchmark | a corpus, a judge-free runner, and a findings document that records its own mistakes |
 
 ## Measured
 
@@ -117,19 +120,19 @@ is one the fixture's own author lists as a reasonable objection. Measurement
 .md's rules say a gap inside the corpus's resolution is not a result in
 either direction, so the iteration stops here rather than tuning a prompt to
 suppress an objection the corpus itself calls defensible. What would move it
-is a larger TypeScript corpus, not a narrower reviewer.
+is a larger TypeScript corpus.
 
 Nothing above is a claim about the hosted product with a learned codebase,
 about Contender, or about a corpus anyone else wrote.
 
-### End to end, on GitHub (2026-09-03)
+### Run through GitHub (2026-09-03)
 
 The corpora were materialised into a private repository
-(`jdziat/nitpick-bench`, one branch and one pull request per fixture, 44 in
+(`nitpick-oss/nitpick-bench`, one branch and one pull request per fixture, 44 in
 all) and reviewed by the shipped GitHub Action (release install, incremental
 review, the job summary, the lot) with `anthropic/claude-sonnet-4.6`, related
 context on, and `min_severity: nit`. `cmd/benchrepo score` reads the posted
-review comments back and scores them with the harness's own scorer.
+review comments back and scores them with the runner's own scorer.
 
 | | |
 |---|---|
@@ -145,7 +148,7 @@ sorted-for-min-nit), cross-file-sort-nit, and retry-no-backoff, where the one
 noise finding landed. Every `critical`, `error` and `warning` plant in the
 three corpora was located on the real pull request.
 
-This is the number a user of the Action gets, not a harness number: it went
+This is the number a user of the Action gets, not a runner number: it went
 through GitHub's diff, the review API, the comment cap, and the fingerprint
 markers. It is also a single run, on fixtures this project wrote, against no
 incumbent: the private repository is where Incumbent's hosted app can be
@@ -158,10 +161,10 @@ the same 44 pull requests as they opened. This is the comparison the CLI
 cache could not give: the hosted product, with the repository to index, its
 own analyzers, and no free-allowance caveat. Both reviewers saw identical
 diffs at identical times. `cmd/benchrepo score` scores each reviewer's
-inline comments with the harness's scorer; a review with no inline comment
+inline comments with the runner's scorer; a review with no inline comment
 counts as located nothing, which is what it is.
 
-| language | open-nitpick | Incumbent (hosted) |
+| language | nitpick | Incumbent (hosted) |
 |---|---|---|
 | Go | R 16/18, N 0/19 | R 14/18, N 4/19 |
 | Python | R 6/8, N 1/9 | R 7/8, N 0/9 |
@@ -193,19 +196,19 @@ between the two columns was checked against the actual comments:
 - `go-empty-filter-deletes-all`: its extra finding is golangci-lint's
   `errcheck` on an ignored `fmt.Fprintf`, which it ran and this run did
   not: the benchmark runner has no golangci-lint installed, so
-  open-nitpick's analyzer auto-detection had nothing to run. That is a real
+  nitpick's analyzer auto-detection had nothing to run. That is a real
   difference in the hosted product's favour: it brings its analyzers.
 - `go-hardcoded-secret`, `php-forbidden-vs-404`, `defensive-copy-nit`:
   Incumbent posted a walkthrough and no inline comment on all three. The
   committed `sk-live-` key is the one miss that matters.
 - `python-secret-to-audit-log`, `retry-no-backoff`: Incumbent found what
-  open-nitpick's single noise finding sat next to; on Python it is one
+  nitpick's single noise finding sat next to; on Python it is one
   plant ahead.
 
 **What the hosted product does that this does not.** Every Incumbent
 comment carries a category, an effort label, a proposed fix as a diff, a
 committable suggestion, and a prompt for an agent; several carry the shell
-script it ran to verify the finding against the repository. open-nitpick's
+script it ran to verify the finding against the repository. nitpick's
 comment carries the severity, the class, the title, the consequence, and
 which model found and triaged it. On a defect both found, both comments were
 right; theirs is longer and more actionable, ours is shorter and says who
@@ -223,8 +226,7 @@ this reviewer.
 
 ### After the remediation plan (2026-09-04)
 
-See [Remediation](remediation.md) for the plan and what each step
-measured. On the benchmark repository, re-laid-out so nothing tells either
+On the benchmark repository, re-laid-out so nothing tells either
 reviewer it is reading a fixture, the shipped Action moved from 33 to 36 of
 41 plants, recovering four of the eight misses; the four still missed are
 the `info` plants, on which the new info corpus puts the default reviewer at
@@ -241,7 +243,7 @@ pass. Two things it does not control for, both of which cut the same way for
 both reviewers: the first layout told the model it was reading fixtures, and
 the incumbent's run predates the four fixtures it never reviewed at all.
 
-| | open-nitpick, after remediation | Incumbent (hosted), first full run |
+| | nitpick, after remediation | Incumbent (hosted), first full run |
 |---|---|---|
 | plants located | **36 of 41** | 30 of 41 |
 | noise, at the shipped `min_severity: info` | 8 over 44 | 5 over 44 |
@@ -259,9 +261,9 @@ above.
 
 | reviewer | $ per review on these corpora | ratio |
 |---|---|---|
-| Incumbent, on demand | $0.25 – $0.36 | 1× |
-| open-nitpick, sonnet-4.6 with related context | $0.019 – $0.022 | 12 – 19× cheaper |
-| open-nitpick, glm-5.3-flash with related context | $0.0011 – $0.0018 | 140 – 330× cheaper |
+| Incumbent, on demand | $0.25 to $0.36 | 1× |
+| nitpick, sonnet-4.6 with related context | $0.019 to $0.022 | 12 to 19× cheaper |
+| nitpick, glm-5.3-flash with related context | $0.0011 to $0.0018 | 140 to 330× cheaper |
 
 The seat-priced plan is a different arithmetic and depends on how many pull
 requests a seat reviews a month; at $24 a seat and one review a day it is
@@ -298,7 +300,7 @@ pass. The three models marked `×2` ran twice.
 | qwen/qwen3.8-max | 0.71 / 0.36 | 1.00 / 0.33 | 0.78 / 0.00 | ~0.78 | $0.044 |
 | openrouter/auto ×2 | 0.81 / 0.19 | 1.00 / 0.79 | 0.75 / 0.21 | 0.87 | unknown |
 | moonshotai/kimi-k3 (earlier sweep) | ties sonnet | ties sonnet | n/a | n/a | 1.5 to 2× sonnet |
-| Incumbent CLI | 0.62 / 0.19 | 0.17 / 0.21 | 0.40 / 0.00 | 0.42 | $0.25 – $0.36 on demand |
+| Incumbent CLI | 0.62 / 0.19 | 0.17 / 0.21 | 0.40 / 0.00 | 0.42 | $0.25 to $0.36 on demand |
 
 Not measured:
 
@@ -348,7 +350,7 @@ was not the models.
 
 **The corpus shipped two defects it did not plant.** Three unrelated models
 flagged the same two lines: `info-go-close-error-on-write` rewrote a file
-that had been created with mode 0600 through `os.Create`, which is 0666, and
+created with mode 0600 through `os.Create`, which is 0666, and
 `go-cache-get-unchecked` wrote the render error's text into the HTTP
 response. Both were real, both were unplanted, and both were scored as
 noise against every model that saw them. The fixtures now keep the mode and
@@ -385,11 +387,11 @@ after column is two runs each with related context on. Recall is over the
 
 Per corpus, related context on, two runs each:
 
-| corpus | glm before → base rules only → with GLM note | qwen before → base rules only → with Qwen note | sonnet before → after |
+| corpus | glm: before, base rules only, with GLM note | qwen: before, base rules only, with Qwen note | sonnet: before, after |
 |---|---|---|---|
-| tuning | 0.81/0.31 → 0.78/0.25 → 0.77/0.23 | 0.69/0.19 → 0.72/0.00 → 0.81/0.03 | 0.81/0.25 → 0.88/0.16 |
-| multi-file | 0.92/0.64 → 0.96/0.19 → 1.00/0.30 | 1.00/0.07 → 0.92/0.07 → 0.96/0.07 | 1.00/0.43 → 1.00/0.18 |
-| info | 0.70/0.33 → 0.65/0.12 → 0.65/0.00 | 0.80/0.17 → 0.60/0.12 → 0.65/0.00 | 0.50/0.33 → 0.55/0.21 |
+| tuning | 0.81/0.31 to 0.78/0.25 to 0.77/0.23 | 0.69/0.19 to 0.72/0.00 to 0.81/0.03 | 0.81/0.25 to 0.88/0.16 |
+| multi-file | 0.92/0.64 to 0.96/0.19 to 1.00/0.30 | 1.00/0.07 to 0.92/0.07 to 0.96/0.07 | 1.00/0.43 to 1.00/0.18 |
+| info | 0.70/0.33 to 0.65/0.12 to 0.65/0.00 | 0.80/0.17 to 0.60/0.12 to 0.65/0.00 | 0.50/0.33 to 0.55/0.21 |
 
 What that says:
 
@@ -423,8 +425,8 @@ paying per token.
 | model on Synthetic | tuning R / N | multi-file R / N | info R / N | $/review | lost |
 |---|---|---|---|---|---|
 | hf:zai-org/GLM-5.3-Flash, run 1 | 0.88 / 0.12 | 0.92 / 0.14 | 0.70 / 0.00 | n/a | 0 |
-| hf:zai-org/GLM-5.3-Flash, run 2 | 0.69 / 0.19 | 0.92 / 0.21 | 0.78 / 0.09 | $0.0025 – $0.0031 | 1 of 42 |
-| hf:Qwen/Qwen3.8-27B | 0.75 / 0.00 | 0.83 / 0.14 | 0.60 / 0.08 | $0.010 – $0.023 | 0 |
+| hf:zai-org/GLM-5.3-Flash, run 2 | 0.69 / 0.19 | 0.92 / 0.21 | 0.78 / 0.09 | $0.0025 to $0.0031 | 1 of 42 |
+| hf:Qwen/Qwen3.8-27B | 0.75 / 0.00 | 0.83 / 0.14 | 0.60 / 0.08 | $0.010 to $0.023 | 0 |
 
 GLM's two sequential runs differ by 0.19 on the tuning corpus, which is
 three plants and a reminder of what one run is worth. Taken together the
@@ -443,8 +445,8 @@ for the 26b.
 
 | model | tuning R / N | multi-file R / N | info R / N | $/review | lost |
 |---|---|---|---|---|---|
-| google/gemma-4-31b-it | 0.70 / 0.22 | 0.89 / 0.05 | 0.50 / 0.32 | $0.0003 – $0.0011 | 21 of 168 |
-| google/gemma-4-26b-a4b-it | 0.47 / 0.07 | 0.67 / 0.07 | 0.30 / 0.08 | $0.0004 – $0.0006 | 1 of 42 |
+| google/gemma-4-31b-it | 0.70 / 0.22 | 0.89 / 0.05 | 0.50 / 0.32 | $0.0003 to $0.0011 | 21 of 168 |
+| google/gemma-4-26b-a4b-it | 0.47 / 0.07 | 0.67 / 0.07 | 0.30 / 0.08 | $0.0004 to $0.0006 | 1 of 42 |
 
 The 31b is the cheapest model in these tables to reach qwen3.8-27b's
 multi-file recall, and its multi-file noise (0.05) is the lowest of any
@@ -471,9 +473,9 @@ endpoint with no fallback. Two runs per corpus, engine log kept:
 
 | gemma-4-31b-it | tuning R / N | multi-file R / N | info R / N | $/review | lost | stalls | wall clock per corpus |
 |---|---|---|---|---|---|---|---|
-| default routing, 4 attempts, capped and re-sampled retries | 0.72 / 0.12 | 0.92 / 0.11 | 0.50 / 0.38 | $0.0003 – $0.0019 | 0 of 168 | 41 | 1 – 3 hours |
-| pinned to deepinfra/turbo, related context on | 0.78 / 0.19 | 0.88 / 0.04 | 0.55 / 0.17 | $0.0003 – $0.0004 | 0 of 168 | 0 | about 3 minutes |
-| pinned, related context off | 0.84 / 0.09 | 0.62 / 0.18 | 0.60 / 0.08 | $0.0003 – $0.0004 | 0 | 0 | about 3 minutes |
+| default routing, 4 attempts, capped and re-sampled retries | 0.72 / 0.12 | 0.92 / 0.11 | 0.50 / 0.38 | $0.0003 to $0.0019 | 0 of 168 | 41 | 1 to 3 hours |
+| pinned to deepinfra/turbo, related context on | 0.78 / 0.19 | 0.88 / 0.04 | 0.55 / 0.17 | $0.0003 to $0.0004 | 0 of 168 | 0 | about 3 minutes |
+| pinned, related context off | 0.84 / 0.09 | 0.62 / 0.18 | 0.60 / 0.08 | $0.0003 to $0.0004 | 0 | 0 | about 3 minutes |
 
 Getting there took three more fixes, each found by the pinned run failing
 in a new way and each general:
@@ -512,8 +514,8 @@ corpus, related context on, no stalls, no lost reviews:
 
 | gpt-5.6-luna | tuning R / N | multi-file R / N | info R / N | $/review |
 |---|---|---|---|---|
-| old prompt, one run | 0.81 / 0.50 | 0.83 / 0.21 | 0.70 / 0.17 | $0.0004 – $0.0007 |
-| current prompt, two runs | 0.81 / 0.28 | 0.92 / 0.04 | 0.50 / 0.04 | $0.0005 – $0.0023 |
+| old prompt, one run | 0.81 / 0.50 | 0.83 / 0.21 | 0.70 / 0.17 | $0.0004 to $0.0007 |
+| current prompt, two runs | 0.81 / 0.28 | 0.92 / 0.04 | 0.50 / 0.04 | $0.0005 to $0.0023 |
 
 Tuning noise roughly halved and multi-file noise fell to 0.04 with recall
 up, which is the same shape the base-prompt rules produced for every other
@@ -538,8 +540,8 @@ over every model the review reached for, each at its own rate.
 
 | config | tuning R / N | multi-file R / N | info R / N | weighted recall | $/review |
 |---|---|---|---|---|---|
-| ensemble-cheap: gemma pinned + glm-5.3-flash on every batch, qwen3.8-27b triages | 0.84 / 0.38 | 0.96 / 0.21 | 0.70 / 0.25 | 0.84 | $0.0065 – $0.0086 |
-| routed: glm-5.3-flash classifies; qwen3.8-27b for security, concurrency and TypeScript; gemma pinned otherwise; qwen triages | 0.84 / 0.12 | 0.92 / 0.04 | 0.65 / 0.00 | 0.81 | $0.0085 – $0.0155 |
+| ensemble-cheap: gemma pinned + glm-5.3-flash on every batch, qwen3.8-27b triages | 0.84 / 0.38 | 0.96 / 0.21 | 0.70 / 0.25 | 0.84 | $0.0065 to $0.0086 |
+| routed: glm-5.3-flash classifies; qwen3.8-27b for security, concurrency and TypeScript; gemma pinned otherwise; qwen triages | 0.84 / 0.12 | 0.92 / 0.04 | 0.65 / 0.00 | 0.81 | $0.0085 to $0.0155 |
 | qwen3.8-27b alone | 0.81 / 0.03 | 0.96 / 0.07 | 0.65 / 0.00 | 0.83 | $0.017 |
 | sonnet-4.6 alone | 0.88 / 0.16 | 1.00 / 0.18 | 0.55 / 0.21 | 0.83 | $0.021 |
 | glm-5.3-flash alone | 0.77 / 0.23 | 1.00 / 0.30 | 0.65 / 0.00 | 0.80 | $0.0015 |
@@ -550,15 +552,15 @@ Rows above are with related context on. Without it the ensemble reaches
 configuration measured, above sonnet.
 
 **The two composite `$/review` cells were re-measured on 2026-09-07.** The
-figures this section shipped with (ensemble-cheap $0.010 – $0.011, routed
-$0.005 – $0.011) came from a harness that keyed its per-model meters by
+figures this section shipped with (ensemble-cheap $0.010 to $0.011, routed
+$0.005 to $0.011) came from a runner that keyed its per-model meters by
 model id, so where two roles resolved to one model the second meter replaced
 the first and that model's spend left the total (issue 45). Neither route
 file names a `validate` model, so the validation client, built from
 `default`, carried the reviewer's model id and collided with it in both.
 The cells above span two fresh runs under the fix: same two route files,
 same three corpora, two runs each, related context on. The second run also
-measured `qwen3.8-27b` alone alongside them, at $0.0171 – $0.0209 per
+measured `qwen3.8-27b` alone alongside them, at $0.0171 to $0.0209 per
 review, which is the only same-day single-model baseline here. Every other
 cell in the table is unchanged and still from 2026-09-05, so read the two
 composite costs against each other and against that qwen figure rather than
@@ -569,15 +571,14 @@ What that says:
 - **The ensemble is the cheap configuration, not the routed one.** Measured
   against qwen alone in the same run: ensemble-cheap costs 0.31 to 0.48 of
   it per review across the three corpora, routed 0.41 to 0.91, and routed
-  sits within a tenth of qwen's price on tuning and multi-file. The section
-  previously claimed routed was qwen at a third of the price; that fraction
-  belongs to the ensemble.
+  sits within a tenth of qwen's price on tuning and multi-file. The third-of-qwen
+  cost ratio belongs to the ensemble, not the routed setup.
 - **What routed buys is quiet on the tuning corpus.** Noise 0.09 against
   the ensemble's 0.22 there, with recall 0.88 against 0.84. On multi-file
   the ordering reverses: ensemble 1.00 recall at 0.00 noise against routed's
   0.88 at 0.14. On info the two tie at 0.70.
 - **The claim that the qwen triage pass carried most of routed's cost is
-  withdrawn.** It came from the same defect, and the harness prints no
+  withdrawn.** It came from the same defect, and the runner prints no
   per-model split, so nothing here measured it.
 - **The ensemble buys recall with noise.** Weighted recall 0.84 is the
   best measured, and its info recall (0.70) is the best of any
@@ -589,7 +590,7 @@ What that says:
 - **The router works.** Its tally sends every security, concurrency and
   TypeScript batch to qwen and the rest to gemma, and the ordering of
   routes is visible in the report. Its per-batch cost was read off the same
-  broken accounting and is withdrawn, not re-measured.
+  broken accounting and is withdrawn without a re-measurement.
 - **The cross-file route never fired.** Batches hold one file each in these
   corpora (the cross-file signal travels as related context, not as batch
   size), so a `min_files: 2` match on batch size matched nothing. The

@@ -3,6 +3,10 @@ package evals
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"io"
@@ -11,17 +15,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 
-	"github.com/jdziat/open-nitpick/internal/config"
-	"github.com/jdziat/open-nitpick/internal/llm"
-	"github.com/jdziat/open-nitpick/internal/review"
-	securitypkg "github.com/jdziat/open-nitpick/internal/security"
-	"github.com/jdziat/open-nitpick/internal/vcs"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/llm"
+	"github.com/nitpick-oss/nitpick/internal/review"
+	securitypkg "github.com/nitpick-oss/nitpick/internal/security"
+	"github.com/nitpick-oss/nitpick/internal/vcs"
 )
 
 // Environment variables controlling a run.
@@ -42,6 +47,13 @@ const (
 	// was taken under. A name config does not accept fails at setup rather than
 	// measuring the default under a label it did not earn.
 	EnvReasoning = "NITPICK_EVAL_REASONING"
+
+	// EnvMaxTokens sets models.default.max_tokens for the run. A cap low enough
+	// that the model's reasoning fills it makes the first call come back empty at
+	// the length cap, which is the case the retry with reasoning off exists for
+	// and which fixtures this small never reach at the shipped ceiling. Empty
+	// sends none, as every earlier number here did.
+	EnvMaxTokens = "NITPICK_EVAL_MAX_TOKENS"
 
 	// EnvRuns sets how many times each fixture is reviewed, which is what makes
 	// a stability column possible.
@@ -264,9 +276,10 @@ func (m Model) provider() string {
 
 // Options configure a run.
 type Options struct {
-	Models   []Model
-	Fixtures []Fixture
-	Runs     int
+	Models       []Model
+	Fixtures     []Fixture
+	Runs         int
+	SampleOffset int
 
 	// CaptureDir, when set, receives every raw model response.
 	CaptureDir string
@@ -292,6 +305,11 @@ type Options struct {
 	// measures two variants of the engine against the same corpus.
 	Tune func(*config.Config)
 
+	// Decider, when set, answers the review.jev stage in place of the real client. It
+	// is how a study records the exact state the decision model was shown for each
+	// finding, and scores it, without the engine knowing.
+	Decider review.Decider
+
 	// buildClient constructs the model client. It is unexported and nil in
 	// every real run, where llm.Build is used.
 	//
@@ -302,6 +320,12 @@ type Options struct {
 	// neighbours, since a cost column silently reading zero is indistinguishable
 	// from a model that charged almost nothing.
 	buildClient func(config.ModelSpec) (*llm.Client, error)
+
+	// Standards, when set, is handed to every review in the run as the measurement
+	// of the base revision, so an arm can compare a reviewer told a repository's
+	// conventions with one that is not. The caller measured it, so the harness has
+	// no checkout to read it from.
+	Standards *review.StandardsRef
 }
 
 // LoadDotEnv reads KEY=VALUE pairs from path into the process environment
@@ -385,13 +409,27 @@ func OptionsFromEnv() (Options, error) {
 		opts.Log = slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	}
 
-	if raw := strings.TrimSpace(os.Getenv(EnvRuns)); raw != "" {
-		var n int
-		if _, err := fmt.Sscanf(raw, "%d", &n); err == nil && n > 0 {
-			opts.Runs = n
+	if raw := strings.TrimSpace(os.Getenv(EnvMaxTokens)); raw != "" {
+		if n, err := strconv.Atoi(raw); err != nil || n < 1 {
+			return opts, fmt.Errorf("%s=%q: want a positive integer", EnvMaxTokens, raw)
 		}
 	}
 
+	if raw := strings.TrimSpace(os.Getenv(EnvRuns)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return opts, fmt.Errorf("%s=%q: want a positive integer", EnvRuns, raw)
+		}
+		opts.Runs = n
+	}
+
+	if raw := os.Getenv("NITPICK_EVAL_SAMPLE_OFFSET"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return opts, fmt.Errorf("invalid sample offset %q", raw)
+		}
+		opts.SampleOffset = n
+	}
 	if raw := strings.TrimSpace(os.Getenv(EnvFixtures)); raw != "" {
 		// Resolved against both corpora, not against the default list: naming a
 		// held-out fixture has to select it, or the held-out set could only be
@@ -432,7 +470,9 @@ func OptionsFromEnv() (Options, error) {
 				EnvFixtures, len(unknown), strings.Join(unknown, ", "), strings.Join(names, ", "))
 		}
 
-		opts.Fixtures = kept
+		if len(kept) > 0 {
+			opts.Fixtures = kept
+		}
 	}
 
 	if raw := strings.TrimSpace(os.Getenv(EnvTimeout)); raw != "" {
@@ -648,7 +688,28 @@ func buildRepo(dir string, f Fixture) error {
 // captureProvider records the published review instead of sending it anywhere.
 type captureProvider struct {
 	*vcs.Local
-	review *vcs.Review
+	review  *vcs.Review
+	fixture Fixture
+}
+
+// PullRequest is the local one with the fixture's own title, body and head message laid over it,
+// when it has any. A working-tree review reports none, so without this a fixture could not say
+// what the author wrote beside the change.
+func (c *captureProvider) PullRequest(ctx context.Context, ref vcs.Ref) (*vcs.PullRequest, error) {
+	pr, err := c.Local.PullRequest(ctx, ref)
+	if err != nil || pr == nil {
+		return pr, err
+	}
+	if c.fixture.PRTitle != "" {
+		pr.Title = c.fixture.PRTitle
+	}
+	if c.fixture.PRBody != "" {
+		pr.Body = c.fixture.PRBody
+	}
+	if c.fixture.HeadMessage != "" {
+		pr.HeadMessage = c.fixture.HeadMessage
+	}
+	return pr, nil
 }
 
 func (c *captureProvider) PublishReview(_ context.Context, _ vcs.Ref, r vcs.Review) error {
@@ -663,18 +724,48 @@ type recordingLLM struct {
 
 	mu        sync.Mutex
 	responses []string
+	calls     []CapturedCall
+}
+
+// CapturedCall retains the request and stage behind one provider outcome.
+type CapturedCall struct {
+	RequestID string          `json:"request_id"`
+	Role      string          `json:"role"`
+	Messages  []llms.Message  `json:"messages"`
+	Options   json.RawMessage `json:"options"`
+	Response  *llms.Response  `json:"response,omitempty"`
+	Failure   string          `json:"failure,omitempty"`
 }
 
 func (r *recordingLLM) GenerateContent(ctx context.Context, msgs []llms.Message, opts ...llms.CallOption) (*llms.Response, error) {
 	resp, err := r.inner.GenerateContent(ctx, msgs, opts...)
+	return resp, errors.Join(err, r.recordResponse(ctx, msgs, opts, resp, err))
+}
 
-	if resp != nil {
-		r.mu.Lock()
-		r.responses = append(r.responses, resp.Content)
-		r.mu.Unlock()
+func (r *recordingLLM) recordResponse(ctx context.Context, msgs []llms.Message, opts []llms.CallOption, resp *llms.Response, callErr error) error {
+	applied := *llms.ApplyOptions(opts...)
+	applied.Trace = nil
+	options, err := json.Marshal(applied)
+	if err != nil {
+		return fmt.Errorf("capture request options: %w", err)
 	}
-
-	return resp, err
+	request, err := json.Marshal([]any{r.inner.Provider(), r.inner.Model(), msgs, applied})
+	if err != nil {
+		return fmt.Errorf("capture request identity: %w", err)
+	}
+	hash := sha256.Sum256(request)
+	call := CapturedCall{RequestID: hex.EncodeToString(hash[:]), Role: llm.CallRole(ctx),
+		Messages: msgs, Options: options, Response: resp}
+	if callErr != nil {
+		call.Failure = callErr.Error()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, call)
+	if resp != nil {
+		r.responses = append(r.responses, resp.Content)
+	}
+	return nil
 }
 
 func (r *recordingLLM) Stream(ctx context.Context, msgs []llms.Message, opts ...llms.CallOption) (<-chan llms.StreamChunk, error) {
@@ -710,6 +801,9 @@ type RunResult struct {
 
 	// Responses are the raw model outputs seen during the run.
 	Responses []string
+	Calls     []CapturedCall
+	Snapshots []review.Snapshot
+	Replay    struct{ Hits, Misses int64 }
 
 	// Usage is what the provider REPORTED this review spent, summed over every
 	// call the run made, review, triage, any repair round-trip. It is the
@@ -734,7 +828,7 @@ type RunResult struct {
 	// TestAFailedRunStillDeclaresItsScale pins it.
 	Scale SeverityScale
 
-	Err      error
+	Err      error `json:"-"`
 	Duration time.Duration
 }
 
@@ -747,6 +841,8 @@ func Run(ctx context.Context, model Model, f Fixture, runIndex int, opts Options
 // RunWithPersona reviews a fixture with an explicit persona, which is how tone
 // and nitpick-level variants are compared.
 func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, opts Options, persona config.Persona) RunResult {
+	runIndex += opts.SampleOffset
+	ctx = llm.WithResponseSample(ctx, fmt.Sprintf("%s/%s/%d", model.ID, f.Name, runIndex))
 	started := time.Now()
 
 	// The declaration is made before anything that can fail, because it depends
@@ -761,6 +857,9 @@ func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, o
 	// whole row to n/a. Which of the two a reader sees depended on where in this
 	// function the provider happened to break.
 	cfg := evalConfig(model)
+	if strings.HasPrefix(cfg.Models.Default.Model, "route-file-error: ") {
+		return RunResult{Model: model.ID, Fixture: f.Name, Run: runIndex, Scale: ourSeverityScale(cfg), Err: fmt.Errorf("evaluation route: %s", strings.TrimPrefix(cfg.Models.Default.Model, "route-file-error: "))}
+	}
 	cfg.Persona = persona.Resolve()
 	if opts.Tune != nil {
 		opts.Tune(cfg)
@@ -785,7 +884,7 @@ func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, o
 
 	build := opts.buildClient
 	if build == nil {
-		build = llm.Build
+		build = func(spec config.ModelSpec) (*llm.Client, error) { return llm.BuildContext(ctx, spec) }
 	}
 
 	client, err := build(cfg.Models.Default)
@@ -794,20 +893,13 @@ func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, o
 		return out
 	}
 
-	// Metering sits under the recorder so both see the same calls: one review
-	// makes several (review, triage, and a repair round-trip when a provider
-	// answers with unparseable JSON), and every one of them is billed.
-	//
-	// It also sits OUTSIDE the resilience wrapper llm.Build installed, because
-	// that wrapper is what a real review runs behind and this harness measures
-	// the shipped path. The price is one call per logical request rather than
-	// one per attempt: a retried request contributes only the attempt that
-	// succeeded, and the attempts a provider may have billed for before it are
-	// invisible. Understated, never overstated, see TokenUsage.Failed.
+	// Retain raw replies alongside per-attempt usage, including calls before a failure.
 	meter := MeterClient(client)
 
 	recorder := &recordingLLM{inner: client.LLM}
 	client.LLM = recorder
+	recorders := []*recordingLLM{recorder}
+	clients := []*llm.Client{client}
 
 	// A composite run builds its own roles from the route file and meters
 	// every client it reaches for, so the row's cost is the sum of each
@@ -823,7 +915,7 @@ func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, o
 		mmu    sync.Mutex
 	)
 	if model.Composite() {
-		built, err := llm.BuildRoles(cfg)
+		built, err := llm.BuildRolesContext(ctx, cfg)
 		if err != nil {
 			out.Err = fmt.Errorf("route file %s: %w", model.RouteFile, err)
 			out.Duration = time.Since(started)
@@ -836,35 +928,40 @@ func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, o
 				return
 			}
 			meters[c] = MeterClient(c)
+			recorded := &recordingLLM{inner: c.LLM}
+			c.LLM = recorded
+			recorders = append(recorders, recorded)
+			clients = append(clients, c)
 		}
 		built.Each(meterInto)
 		inner := built.Build
 		built.Build = func(spec config.ModelSpec) (*llm.Client, error) {
 			c, err := inner(spec)
 			if err == nil {
-				meterInto(c)
+				(&llm.Roles{Review: c}).Each(meterInto)
 			}
 			return c, err
 		}
 		roles = built
 	}
 
-	provider := &captureProvider{Local: vcs.NewLocal(dir, io.Discard)}
+	provider := &captureProvider{Local: vcs.NewLocal(dir, io.Discard), fixture: f}
 
-	engine := &review.Engine{
-		Config: cfg,
-
-		// One model in both roles, which is a deliberate limit on what the
-		// matrix measures: it ranks reviewers, and giving each contender a
-		// different triager would confound the two. The shipped .nitpick.yaml
-		// splits the roles, so no number produced here is a measurement of the
-		// shipped pairing, in particular a model annotated in DefaultModels as
-		// good value was ranked as a REVIEWER and has never been measured
-		// triaging another model's findings.
-		Roles:       roles,
-		Provider:    provider,
-		Log:         cmpLogger(opts.Log),
-		Instruction: securityPersonaInstruction(),
+	engine := review.NewEngine(cfg, provider, review.NoPolicy("offline fixtures have no forge base"),
+		func(*config.Config) (*llm.Roles, error) { return roles, nil }, cmpLogger(opts.Log))
+	engine.Roles = roles
+	engine.Decider = opts.Decider
+	if cfg.Review.GenerationLookups {
+		engine.RepoRoot = dir
+	}
+	engine.Instruction = securityPersonaInstruction()
+	var snapshotsMu sync.Mutex
+	if opts.CaptureDir != "" {
+		engine.OnSnapshot = func(snapshot review.Snapshot) {
+			snapshotsMu.Lock()
+			defer snapshotsMu.Unlock()
+			out.Snapshots = append(out.Snapshots, snapshot)
+		}
 	}
 
 	// Retrieval, when the arm asks for it. A failure to build it fails the run
@@ -884,6 +981,26 @@ func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, o
 		engine.Knowledge = k
 	}
 
+	if opts.Standards != nil {
+		engine.Standards = opts.Standards
+		engine.StandardsStatus = review.StandardsStatus{State: review.StandardsActive, Standards: len(opts.Standards.Report().Standards())}
+	}
+
+	ctx = llm.WithToolChatObserver(ctx, func(callCtx context.Context, call llm.ToolChatObservation) error {
+		mmu.Lock()
+		var recorder *recordingLLM
+		for index, candidate := range clients {
+			if candidate == call.Client {
+				recorder = recorders[index]
+				break
+			}
+		}
+		mmu.Unlock()
+		if recorder == nil {
+			return errors.New("bounded request client was not registered for capture")
+		}
+		return recorder.recordResponse(callCtx, call.Messages, call.Options, call.Response, call.Err)
+	})
 	runCtx := ctx
 	if opts.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -898,7 +1015,19 @@ func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, o
 		out.Knowledge = report.Knowledge
 	}
 	out.Review = provider.review
-	out.Responses = recorder.captured()
+	mmu.Lock()
+	for _, recorded := range recorders {
+		out.Responses = append(out.Responses, recorded.captured()...)
+		recorded.mu.Lock()
+		out.Calls = append(out.Calls, recorded.calls...)
+		recorded.mu.Unlock()
+	}
+	for _, client := range clients {
+		hits, misses := client.ResponseCacheStats()
+		out.Replay.Hits += hits
+		out.Replay.Misses += misses
+	}
+	mmu.Unlock()
 
 	// Read after the review, including when it failed: a run that died at
 	// triage still paid for the review calls that preceded it, and dropping
@@ -910,6 +1039,9 @@ func RunWithPersona(ctx context.Context, model Model, f Fixture, runIndex int, o
 		mmu.Unlock()
 	}
 
+	if err == nil && report != nil && !report.PipelineComplete() {
+		err = fmt.Errorf("incomplete review: files=%v stages=%v", report.Incomplete, report.FailedStages())
+	}
 	out.Err = err
 	out.Duration = time.Since(started)
 
@@ -1060,6 +1192,10 @@ func evalConfig(model Model) *config.Config {
 		Reasoning:   config.ReasoningLevel(strings.TrimSpace(os.Getenv(EnvReasoning))),
 	}
 
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(EnvMaxTokens))); err == nil && n > 0 {
+		cfg.Models.Default.MaxTokens = n
+	}
+
 	if model.RouteFile != "" {
 		// Errors surface when the run builds its clients; evalConfig has no
 		// error return and a bad file must not be silently a plain run.
@@ -1071,6 +1207,7 @@ func evalConfig(model Model) *config.Config {
 	// Linters are deterministic and separately tested; excluding them keeps the
 	// score a measurement of the prompt.
 	cfg.Linters.Mode = config.LinterOff
+	cfg.Review.GenerationLookups = os.Getenv("NITPICK_EVAL_GENERATION_LOOKUPS") == "1"
 
 	// On unless the run asks, matching the shipped default; the switch is
 	// how the layer's own contribution gets measured.

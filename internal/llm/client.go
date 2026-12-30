@@ -9,18 +9,25 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	llms "github.com/nocturnium/llm-go-sdk/v6"
 	"github.com/nocturnium/llm-go-sdk/v6/pkg/middleware/resilience"
 	_ "github.com/nocturnium/llm-go-sdk/v6/pkg/providers/all" // register every provider with llms.New
 
-	"github.com/jdziat/open-nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/config"
+	"github.com/nitpick-oss/nitpick/internal/telemetry"
 )
 
 // defaultMaxRetries bounds transient-failure retries when the config is silent.
@@ -53,6 +60,22 @@ type Client struct {
 	// batch, and a config that lowers one has no reason to want the other.
 	stallRetries int
 
+	// noTemperature is set once a router has refused a request because no
+	// endpoint for the model takes a temperature. It is per client, so the
+	// refusal is paid for once and not on every call.
+	noTemperature atomic.Bool
+
+	// reasoningMandatory is set once the provider has refused to turn
+	// reasoning off for this model. It is per client, like noTemperature, so
+	// a retry that cannot work is not sent again on every batch.
+	reasoningMandatory atomic.Bool
+
+	// forcedToolChoiceUnsupported is set once the provider has refused a
+	// forced tool_choice ("required" or a named function). It is per client,
+	// so later peers and critique turns downgrade to "auto" upfront without
+	// paying a 400 round-trip on every forced submission.
+	forcedToolChoiceUnsupported atomic.Bool
+
 	// clock replaces time.Now for the retry budget. Nil outside tests.
 	clock func() time.Time
 
@@ -62,7 +85,18 @@ type Client struct {
 
 	// retries receives the SDK's retry callback. Nil on a client built for a
 	// test, which bypasses the resilience wrapper entirely.
-	retries *retryLog
+	retries  *retryLog
+	observed *observedLLM
+
+	// replay answers a request it has already paid for from disk. Nil unless
+	// the operator set EnvResponseCache.
+	replay *replayLLM
+
+	// ledgered is the notary's hook. Nil until UseLedger is first called.
+	ledgered *ledgerLLM
+
+	// tracer is kept so a ledger attached after UseTracer reports too.
+	tracer telemetry.Tracer
 }
 
 // Provider returns the configured provider name.
@@ -73,6 +107,68 @@ func (c *Client) Model() string { return c.Spec.Model }
 
 // String describes the client as provider/model, for logs and errors.
 func (c *Client) String() string { return c.Spec.Provider + "/" + c.Spec.Model }
+
+// ToolChatObservation keeps bounded requests visible without wrapping them in retries.
+type ToolChatObservation struct {
+	Client   *Client
+	Messages []llms.Message
+	Options  []llms.CallOption
+	Response *llms.Response
+	Err      error
+}
+
+type toolChatObserverKey struct{}
+
+// WithToolChatObserver attaches local evidence capture to bounded requests. The
+// capture is optional to attach, but not to lose: an error from observe is joined
+// into ToolChat's error, so a run that was meant to retain every request fails
+// instead of counting a request it could not record.
+func WithToolChatObserver(ctx context.Context, observe func(context.Context, ToolChatObservation) error) context.Context {
+	return context.WithValue(ctx, toolChatObserverKey{}, observe)
+}
+
+// ToolChat makes one attempt, retaining replay and metering but bypassing retries.
+// Two capability refusals are adapted before failing: a model that refuses to
+// turn reasoning off is asked at its lowest effort, and a model that refuses a
+// forced tool_choice ("required" or a named function) is asked with "auto" and
+// a closing directive while keeping the offered tools intact for prefix cache
+// reuse. Both refusals are remembered per client so later turns avoid the 400.
+func (c *Client) ToolChat(ctx context.Context, msgs []llms.Message, opts ...llms.CallOption) (*llms.Response, error) {
+	inner := c.LLM
+	if c.replay != nil {
+		inner = c.replay
+	} else if c.observed != nil {
+		inner = c.observed
+	}
+	// ToolChat skips the resilience wrapper where the hook sits, so it asks the
+	// ledger itself. Without this a deep review's agent turns would be paid for
+	// again on every replay.
+	if c.ledgered != nil && inner != llms.LLM(c.ledgered) {
+		inner = c.ledgered.over(inner)
+	}
+	opts = c.ReasoningOptions(opts)
+	msgs, opts = c.ToolChoiceOptions(msgs, opts)
+	resp, err := inner.GenerateContent(ctx, msgs, opts...)
+	// Refused before any token was produced, so sending it again is not a second attempt that
+	// the loop's step count or the meter should see; what is observed is the request that ran.
+	for range 2 {
+		if next, ok := c.RetryReasoning(err, opts); ok {
+			opts = next
+			resp, err = inner.GenerateContent(ctx, msgs, opts...)
+			continue
+		}
+		if nextMsgs, nextOpts, ok := c.RetryToolChoice(err, msgs, opts); ok {
+			msgs, opts = nextMsgs, nextOpts
+			resp, err = inner.GenerateContent(ctx, msgs, opts...)
+			continue
+		}
+		break
+	}
+	if observe, ok := ctx.Value(toolChatObserverKey{}).(func(context.Context, ToolChatObservation) error); ok {
+		err = errors.Join(err, observe(ctx, ToolChatObservation{Client: c, Messages: msgs, Options: opts, Response: resp, Err: err}))
+	}
+	return resp, err
+}
 
 // Build constructs a client from a model spec. Unknown providers and missing
 // credentials fail here, before any request is made.
@@ -92,12 +188,22 @@ func BuildContext(ctx context.Context, spec config.ModelSpec) (*Client, error) {
 		return nil, err
 	}
 
-	cfg, err := providerConfig(ctx, spec)
+	route, routed, err := routeFor(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
+	var cfg llms.Config
+	transport := spec.Provider
+	if routed {
+		// The spec is kept as the person wrote it, so what keys off the provider (the router's
+		// reasoning and pinning options, the cache, the cost report) still sees an OpenRouter
+		// model as one. Only the transport changes.
+		cfg, transport = gatewayConfig(spec, route), ProviderNitpick
+	} else if cfg, err = providerConfig(ctx, spec); err != nil {
+		return nil, err
+	}
 
-	client, err := llms.New(spec.Provider, cfg)
+	client, err := llms.New(transport, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("build model %s/%s: %w", spec.Provider, spec.Model, err)
 	}
@@ -120,7 +226,33 @@ func BuildContext(ctx context.Context, spec config.ModelSpec) (*Client, error) {
 	// and the Client needs the resilient client, so the logger cannot be known
 	// yet. It arrives later through setLog.
 	rl := &retryLog{model: spec.Provider + "/" + spec.Model}
-	resilient := resilience.NewResilientClient(client,
+	observed := &observedLLM{inner: client, provider: spec.Provider, model: spec.Model}
+	var inner llms.LLM = observed
+	var replay *replayLLM
+	if (os.Getenv(EnvPurchaseBudget) != "" || os.Getenv(EnvReplayOnly) != "") && strings.TrimSpace(os.Getenv(EnvResponseCache)) == "" {
+		return nil, errors.New("purchase budget and offline replay require a persistent response cache")
+	}
+	if dir := strings.TrimSpace(os.Getenv(EnvResponseCache)); dir != "" {
+		switch {
+		case routed:
+			cfg = gatewayCacheConfig(spec, route)
+		case spec.Provider == ProviderOpenRouter:
+			cfg, err = openRouterConfig(cfg, os.Getenv)
+		case spec.Provider == ProviderSynthetic:
+			cfg, err = syntheticConfig(cfg, os.Getenv)
+		}
+		if err != nil {
+			return nil, err
+		}
+		namespace, err := replayNamespace(spec, cfg)
+		if err != nil {
+			return nil, err
+		}
+		replay = newReplayLLM(observed, filepath.Join(dir, namespace))
+		replay.billingProvider = spec.Provider
+		inner = replay
+	}
+	resilient := resilience.NewResilientClient(inner,
 		resilience.WithMaxRetries(maxRetries),
 		resilience.WithOnRetry(rl.observe))
 
@@ -129,7 +261,7 @@ func BuildContext(ctx context.Context, spec config.ModelSpec) (*Client, error) {
 		mode = config.StructuredAuto
 	}
 
-	return &Client{LLM: resilient, Spec: spec, mode: mode, stallRetries: maxRetries, fallback: fallback, retries: rl}, nil
+	return &Client{LLM: resilient, Spec: spec, mode: mode, stallRetries: maxRetries, fallback: fallback, retries: rl, observed: observed, replay: replay}, nil
 }
 
 // NewClientForTest wraps an arbitrary SDK client, bypassing provider
@@ -190,6 +322,11 @@ type Roles struct {
 	mu      sync.Mutex
 	clients map[string]*Client
 	log     *slog.Logger
+	// ledger is applied to clients built after UseLedger, so a route's model
+	// is recorded like the default one.
+	ledger Ledger
+	// tracer is applied the same way, so a route's model is traced too.
+	tracer telemetry.Tracer
 }
 
 // Each calls fn for every client the roles hold, the named ones first and
@@ -199,10 +336,12 @@ func (r *Roles) Each(fn func(*Client)) {
 		return
 	}
 	seen := map[*Client]bool{}
-	visit := func(c *Client) {
+	var visit func(*Client)
+	visit = func(c *Client) {
 		if c != nil && !seen[c] {
 			seen[c] = true
 			fn(c)
+			visit(c.Fallback())
 		}
 	}
 	for _, c := range []*Client{r.Review, r.Triage, r.Validate, r.Router} {
@@ -220,11 +359,13 @@ func (r *Roles) Each(fn func(*Client)) {
 }
 
 // For returns the client for a spec, building and caching it on first use.
-// The review client is returned for its own spec without a build, so a route
-// that names the default model shares its client.
+// The review client is returned for an identical spec without a build, so a
+// route that names the default model shares its client. Identical means every
+// setting: a client renders temperature, token and reasoning options from its
+// own Spec, so a route that differs only there needs a client of its own.
 func (r *Roles) For(spec config.ModelSpec) (*Client, error) {
-	key := spec.Key()
-	if r.Review != nil && r.Review.Spec.Key() == key {
+	key := specIdentity(spec)
+	if r.Review != nil && specIdentity(r.Review.Spec) == key {
 		return r.Review, nil
 	}
 
@@ -245,11 +386,32 @@ func (r *Roles) For(spec config.ModelSpec) (*Client, error) {
 	if r.log != nil {
 		c.setLog(r.log)
 	}
+	if r.ledger != nil {
+		c.UseLedger(r.ledger)
+	}
+	if r.tracer != nil {
+		c.UseTracer(r.tracer)
+	}
 	if r.clients == nil {
 		r.clients = map[string]*Client{}
 	}
 	r.clients[key] = c
 	return c, nil
+}
+
+// specIdentity keys a client by the whole spec. ModelSpec.Key names only the
+// endpoint and weights, which would hand a route the review client's
+// generation settings.
+func specIdentity(spec config.ModelSpec) string {
+	b, err := json.Marshal(spec)
+	if err != nil {
+		// Validation keeps unencodable values out of a spec, so this is not
+		// expected. If it happens anyway, a key carrying the whole spec in Go
+		// syntax shares a client only between specs that are the same value,
+		// which is the safe direction.
+		return fmt.Sprintf("%#v", spec)
+	}
+	return string(b)
 }
 
 // WithLogger points every client at l and returns r, for the engine to call
@@ -372,17 +534,208 @@ func BuildRolesContext(ctx context.Context, cfg *config.Config) (*Roles, error) 
 }
 
 // CallOptions renders the spec's generation parameters as SDK call options.
-func (c *Client) CallOptions() []llms.CallOption {
+func (c *Client) CallOptions() []llms.CallOption { return callOptions(c.Spec, c.noTemperature.Load()) }
+
+// CallOptionsWith is CallOptions with the temperature and the reasoning level
+// chosen by the caller, for a stage that samples differently from the model's
+// own configuration. A nil temperature or an empty level keeps the model's.
+func (c *Client) CallOptionsWith(temperature *float64, reasoning config.ReasoningLevel) []llms.CallOption {
+	spec := c.Spec
+	if temperature != nil {
+		spec.Temperature = temperature
+	}
+	if reasoning != "" {
+		spec.Reasoning = reasoning
+	}
+	return callOptions(spec, c.noTemperature.Load())
+}
+
+// OmitsTemperature reports whether this client has learned that its model takes
+// no temperature, so a caller building its own options leaves one out.
+func (c *Client) OmitsTemperature() bool { return c.noTemperature.Load() }
+
+// RejectsTemperature reports whether err is OpenRouter's refusal of a request
+// whose temperature no endpoint for the model takes, which require_parameters
+// turns into a failed review on the newest OpenAI and Anthropic models. A caller
+// that sees true sends the call again with [WithoutTemperature]. It only
+// classifies: the router's words name no parameter, so the client learns that
+// its model takes none from a retry that succeeds, through [Client.NoteNoTemperature].
+func (c *Client) RejectsTemperature(err error, call []llms.CallOption) bool {
+	if err == nil || llms.ApplyOptions(call...).Temperature == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no endpoints found") && strings.Contains(msg, "parameters")
+}
+
+// NoteNoTemperature records that a call without a temperature succeeded where
+// the same call with one was refused, so later calls leave the temperature out
+// from the start.
+func (c *Client) NoteNoTemperature() { c.noTemperature.Store(true) }
+
+// RefusesReasoningOff reports whether err is a provider's refusal to turn
+// reasoning off for the model. The refusal is final for that model: the same
+// request is refused every time.
+func RefusesReasoningOff(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "reasoning is mandatory for this endpoint")
+}
+
+// ReasoningOptions is call, with reasoning at the model's lowest effort in place of off when
+// this client has learned the model cannot be told to stop and call asks for it off. A caller
+// that talks to the model without Client's own retries uses it so a tool loop is not refused
+// on every step.
+func (c *Client) ReasoningOptions(call []llms.CallOption) []llms.CallOption {
+	if c.reasoningMandatory.Load() && askedReasoningOff(call) {
+		return c.mandatoryRetryOptions(call)
+	}
+	return call
+}
+
+// RetryReasoning decides whether a request that was refused is sent again. It is when err is
+// a provider's refusal to turn reasoning off and call asked for it; the refusal is learned,
+// and the options returned ask for the lowest effort instead.
+func (c *Client) RetryReasoning(err error, call []llms.CallOption) ([]llms.CallOption, bool) {
+	if !RefusesReasoningOff(err) || !askedReasoningOff(call) {
+		return nil, false
+	}
+	c.reasoningMandatory.Store(true)
+	c.logger().Warn("the model cannot turn reasoning off; sending again at its lowest effort", "model", c.String())
+	return c.mandatoryRetryOptions(call), true
+}
+
+// ReasoningIsMandatory reports whether this client has learned that its model
+// cannot be told to stop reasoning.
+func (c *Client) ReasoningIsMandatory() bool { return c.reasoningMandatory.Load() }
+
+// RefusesForcedToolChoice reports whether err is a provider's 4xx refusal of a
+// forced tool_choice ("required" or a named function). Transport failures,
+// rate limits, 5xx errors, and unrelated 400s return false so transient issues
+// never permanently downgrade the shared client.
+func RefusesForcedToolChoice(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return false
+	}
+	var apiErr *llms.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == 429 || apiErr.StatusCode < 400 || apiErr.StatusCode >= 500 {
+			return false
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	if !strings.Contains(lower, "tool_choice") && !strings.Contains(lower, "tool choice") {
+		return false
+	}
+	for _, transient := range []string{
+		"rate limit", "rate_limit", "too many requests", "overloaded",
+		"timeout", "timed out", "deadline exceeded", "temporarily",
+	} {
+		if strings.Contains(lower, transient) {
+			return false
+		}
+	}
+	for _, signal := range []string{
+		"not supported", "does not support", "unsupported", "not allowed",
+		"invalid", "must be", "cannot", "only \"auto\"", "only 'auto'", "only auto",
+	} {
+		if strings.Contains(lower, signal) {
+			return true
+		}
+	}
+	return false
+}
+
+// ToolChoiceOptions returns msgs and call with forced tool_choice downgraded to
+// "auto" plus a closing directive when this client has learned its endpoint
+// rejects forced tool_choice. Offered tools stay intact so KV prefix caches
+// remain valid across turns.
+func (c *Client) ToolChoiceOptions(msgs []llms.Message, call []llms.CallOption) ([]llms.Message, []llms.CallOption) {
+	if !c.forcedToolChoiceUnsupported.Load() {
+		return msgs, call
+	}
+	tc, forced := askedForcedToolChoice(call)
+	if !forced {
+		return msgs, call
+	}
+	return downgradeToolChoice(msgs, call, tc)
+}
+
+// RetryToolChoice decides whether a request refused for forced tool_choice
+// should be resent with tool_choice="auto" and a short directive on the last
+// user turn. Once learned, later calls downgrade upfront via ToolChoiceOptions.
+func (c *Client) RetryToolChoice(err error, msgs []llms.Message, call []llms.CallOption) ([]llms.Message, []llms.CallOption, bool) {
+	if !RefusesForcedToolChoice(err) {
+		return nil, nil, false
+	}
+	tc, forced := askedForcedToolChoice(call)
+	if !forced {
+		return nil, nil, false
+	}
+	c.forcedToolChoiceUnsupported.Store(true)
+	c.logger().Warn("the model does not support forced tool_choice; sending again with auto",
+		"model", c.String(), "mode", tc.Mode, "tool", tc.Tool)
+	nextMsgs, nextOpts := downgradeToolChoice(msgs, call, tc)
+	return nextMsgs, nextOpts, true
+}
+
+// ForcedToolChoiceUnsupported reports whether this client has learned that its
+// endpoint rejects forced tool_choice ("required" or a named function).
+func (c *Client) ForcedToolChoiceUnsupported() bool { return c.forcedToolChoiceUnsupported.Load() }
+
+func askedForcedToolChoice(call []llms.CallOption) (*llms.ToolChoice, bool) {
+	tc := llms.ApplyOptions(call...).ToolChoice
+	if tc == nil {
+		return nil, false
+	}
+	if tc.Mode == llms.ToolChoiceRequired || tc.Mode == llms.ToolChoiceTool {
+		return tc, true
+	}
+	return nil, false
+}
+
+func downgradeToolChoice(msgs []llms.Message, call []llms.CallOption, tc *llms.ToolChoice) ([]llms.Message, []llms.CallOption) {
+	nextOpts := append(slices.Clone(call), llms.WithToolChoiceAuto())
+	directive := "You must respond with a tool call now."
+	if tc != nil && tc.Mode == llms.ToolChoiceTool && tc.Tool != "" {
+		directive = "Call only the " + tc.Tool + " tool now."
+	}
+	nextMsgs := slices.Clone(msgs)
+	if n := len(nextMsgs); n > 0 && nextMsgs[n-1].Role == llms.RoleUser {
+		if !strings.HasSuffix(strings.TrimSpace(nextMsgs[n-1].Content), directive) {
+			if strings.TrimSpace(nextMsgs[n-1].Content) == "" {
+				nextMsgs[n-1].Content = directive
+			} else {
+				nextMsgs[n-1].Content += "\n\n" + directive
+			}
+		}
+	} else {
+		nextMsgs = append(nextMsgs, llms.Message{Role: llms.RoleUser, Content: directive})
+	}
+	return nextMsgs, nextOpts
+}
+
+// WithoutTemperature returns call with its temperature unset. Options apply in
+// order, so appending the unset is enough and no earlier option is edited.
+func WithoutTemperature(call []llms.CallOption) []llms.CallOption {
+	return append(slices.Clone(call), func(o *llms.CallOptions) { o.Temperature = nil })
+}
+
+// callOptions renders a spec's generation parameters as SDK call options. A
+// temperature the model has been found to refuse is left out.
+func callOptions(spec config.ModelSpec, omitTemperature bool) []llms.CallOption {
 	var opts []llms.CallOption
 
-	if c.Spec.Temperature != nil {
-		opts = append(opts, llms.WithTemperature(*c.Spec.Temperature))
+	if spec.Temperature != nil && !omitTemperature {
+		opts = append(opts, llms.WithTemperature(*spec.Temperature))
 	}
-	if r, ok := reasoningOption(c.Spec.Reasoning); ok {
+	if r, ok := reasoningOption(spec.Reasoning); ok {
 		opts = append(opts, r)
 	}
-	if strings.EqualFold(c.Spec.Provider, "openrouter") {
-		if c.Spec.Reasoning == config.ReasoningOff {
+	if strings.EqualFold(spec.Provider, "openrouter") {
+		if spec.Reasoning == config.ReasoningOff {
 			// The SDK's neutral switch emits thinking.type, while OpenRouter
 			// routes its own reasoning.enabled field to upstream providers.
 			opts = append(opts, llms.WithExtraBodyParam("reasoning", map[string]any{"enabled": false}))
@@ -396,13 +749,13 @@ func (c *Client) CallOptions() []llms.CallOption {
 		routing := map[string]any{
 			"require_parameters": true,
 		}
-		if len(c.Spec.Providers) > 0 {
-			routing["only"] = append([]string(nil), c.Spec.Providers...)
+		if len(spec.Providers) > 0 {
+			routing["only"] = append([]string(nil), spec.Providers...)
 			routing["allow_fallbacks"] = false
 		}
 		opts = append(opts, llms.WithExtraBodyParam("provider", routing))
 	}
-	if len(c.Spec.Providers) > 0 && !strings.EqualFold(c.Spec.Provider, "openrouter") {
+	if len(spec.Providers) > 0 && !strings.EqualFold(spec.Provider, "openrouter") {
 		// OpenRouter's provider routing. "only" restricts the candidate set;
 		// "order" ranks whatever set the other filters leave, which is not the
 		// same thing and was the bug. With order plus allow_fallbacks false,
@@ -416,14 +769,25 @@ func (c *Client) CallOptions() []llms.CallOption {
 		// chosen, and this is what stops the router serving the request from
 		// outside that list when none of them is available.
 		opts = append(opts, llms.WithExtraBodyParam("provider", map[string]any{
-			"only":            append([]string(nil), c.Spec.Providers...),
+			"only":            append([]string(nil), spec.Providers...),
 			"allow_fallbacks": false,
 		}))
 	}
 	switch {
-	case c.Spec.MaxTokens > 0:
-		opts = append(opts, llms.WithMaxTokens(c.Spec.MaxTokens))
-	case strings.EqualFold(strings.TrimSpace(c.Spec.Provider), "anthropic"):
+	case spec.MaxTokens > 0:
+		opts = append(opts, llms.WithMaxTokens(spec.MaxTokens))
+	case (strings.EqualFold(strings.TrimSpace(spec.Provider), "openrouter") || strings.EqualFold(strings.TrimSpace(spec.Provider), ProviderNitpick)) && spec.Reasoning != config.ReasoningOff:
+		// A reasoning model with no cap can think for the whole call timeout.
+		// DeepSeek V4 Flash on a 330 KB prompt gave no answer in 300s at the
+		// default and at effort minimal, and took 157s and 182s at effort low
+		// (tens of thousands of reasoning tokens), because upstreams accept
+		// the effort and ignore it. Gateway aliases can back the same models,
+		// so they share this first-attempt cap. max_tokens counts reasoning
+		// tokens, so a cap ends the runaway in tens of seconds, and the empty
+		// answer at the cap is already retried once with reasoning off. See
+		// issue #214.
+		opts = append(opts, llms.WithMaxTokens(firstAttemptMaxTokens))
+	case strings.EqualFold(strings.TrimSpace(spec.Provider), "anthropic"):
 		// Anthropic's API requires max_tokens, and the SDK fills an unset
 		// one with 4,096, a cap a reasoning model's thinking exhausts on
 		// an ordinary review. Every other provider is sent no cap at all
@@ -432,11 +796,16 @@ func (c *Client) CallOptions() []llms.CallOption {
 		// asking the API what each model's maximum is.
 		opts = append(opts, llms.WithMaxTokens(anthropicUnsetMaxTokens))
 	}
-	if tier := strings.TrimSpace(c.Spec.ServiceTier); tier != "" {
+	if tier := strings.TrimSpace(spec.ServiceTier); tier != "" {
 		opts = append(opts, llms.WithExtraBodyParam("service_tier", tier))
 	}
 	return opts
 }
+
+// firstAttemptMaxTokens caps an OpenRouter request that set no max_tokens and
+// did not turn reasoning off. It is the size the stall and credit retries
+// already use, which is large enough for any review this tool asks for.
+const firstAttemptMaxTokens = creditCappedMaxTokens
 
 // anthropicUnsetMaxTokens is sent to the direct Anthropic provider when no
 // max_tokens is configured, in place of the SDK's 4,096. It is below the

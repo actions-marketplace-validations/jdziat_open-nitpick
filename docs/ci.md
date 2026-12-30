@@ -1,11 +1,12 @@
 # GitHub Actions and other CI
 
-Running the reviewer on a runner rather than from a terminal: the Action and
-the workflow it goes in, the inputs and permissions it needs, what an
-incremental review is, what a fork changes, and the same review as a plain CLI
-call in any other CI. [Usage](usage.md) is the same tool locally.
+Run nitpick inside your CI runner to post inline PR comments and enforce merge gates.
+Follow-up pushes reuse valid prior review work automatically.
+See [All workflows](usage.md) for local usage.
 
 ## GitHub Actions
+
+Start with `dry-run: true` to inspect the job summary before posting PR comments.
 
 ```yaml
 name: Review
@@ -18,7 +19,6 @@ permissions:
   pull-requests: write
 
 concurrency:
-  # A new push supersedes an in-flight review of the same pull request.
   group: nitpick-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
@@ -28,29 +28,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0        # the reviewer needs history to diff against base
-      - uses: jdziat/open-nitpick@v1
+          fetch-depth: 0
+      - uses: nitpick-oss/nitpick@v3
         with:
           provider: openrouter
           model: z-ai/glm-5.3-flash
           api-key: ${{ secrets.OPENROUTER_API_KEY }}
-          # Omit fail-on (or set it to none) until you have seen how the model
-          # behaves on your codebase. A reviewer that blocks merges on its first
-          # false positive is a reviewer the team switches off.
           fail-on: none
-          dry-run: true  # inspect the summary before allowing publication
+          dry-run: true
           skip-drafts: true
 ```
 
-The first run is intentionally non-publishing. Inspect the job summary, then
-remove `dry-run: true` when the configuration and results are ready to publish.
+Once the summary looks right, remove `dry-run: true` and set `fail-on` (`error` or
+`critical`) when ready to gate merges.
 
 ### Talking to it
 
-A comment on the pull request that starts with
-`@open-nitpick` is answered by a second workflow on `issue_comment` and
-`pull_request_review_comment` events, running the Action with
-`command: respond`:
+Add a second workflow with `command: respond` so maintainers can mention
+`@nitpick-review` or start a line with `/nitpick` on pull requests.
 
 ```yaml
 name: Respond
@@ -59,14 +54,18 @@ on:
     types: [created]
   pull_request_review_comment:
     types: [created]
+
 permissions:
   contents: read
   pull-requests: write
   issues: write
+
 jobs:
   respond:
     if: >-
-      (contains(github.event.comment.body, '@open-nitpick') ||
+      (contains(github.event.comment.body, '@nitpick-review') ||
+       contains(github.event.comment.body, '@open-nitpick') ||
+       contains(github.event.comment.body, '/nitpick') ||
        github.event.comment.in_reply_to_id != null) &&
       github.event.comment.user.type != 'Bot'
     runs-on: ubuntu-latest
@@ -74,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: jdziat/open-nitpick@v1
+      - uses: nitpick-oss/nitpick@v3
         with:
           command: respond
           provider: openrouter
@@ -82,68 +81,77 @@ jobs:
           api-key: ${{ secrets.OPENROUTER_API_KEY }}
 ```
 
-`@open-nitpick review` resumes the previous review, or starts one if none exists.
-`@open-nitpick restart-review` reviews the whole PR afresh. The older `re-review`
-and `rereview` aliases also restart.
-`@open-nitpick resolve` on an inline thread resolves it with a reply naming who
-asked. `@open-nitpick improve` runs the wider pass, below. Anything else is a
-question, answered in the same thread by the
-review model with the diff, the lines around the thread, and the thread
-so far as its context; forge-authored text is fenced as untrusted, so a
-comment cannot instruct the model. The comment gets an eyes reaction when
-the run starts and a thumbs-up when it has answered. The handle is
-`review.mention` in `.nitpick.yaml`. This repository's own is
-[.github/workflows/nitpick-respond.yml](https://github.com/jdziat/open-nitpick/blob/main/.github/workflows/nitpick-respond.yml).
+Supported commands work with both `@nitpick-review <cmd>` and `/nitpick <cmd>` at the
+start of a line outside code fences.
+
+| Command | Effect |
+|---|---|
+| `review` | Resume the previous review or start a new one. |
+| `restart-review` | Review the full PR from scratch (aliases: `re-review`, `rereview`). |
+| `resolve` | Resolve an inline review thread with attribution. |
+| `improve` | Run a non-blocking pass covering naming, docs, structure, idiom, and slop. |
+| `fix` / `apply` | Apply a finding's fix (must follow exactly one space, e.g., `/nitpick fix`). |
+| `learn convention <reason>` | Draft a repository learning entry from the thread (requires `review.learnings.learn_from_replies`). |
+| `learn false-positive <reason>` | Draft a false-positive learning entry (excludes `security` and `data-loss`). |
+| `learn accept <hash>` | Open a draft PR adding an approved draft to `.nitpick/learnings/manifest.json` (max 100 entries). |
+| Any other text | Answered in-thread using the diff, surrounding lines, and thread history as untrusted fenced context. |
+
+Configure the mention handle with `review.mention`. Set
+`review.learnings.require_other_accepter: true` to require a second person to accept
+learning drafts. Run `nitpick learn list -repository owner/repo` to inspect stored
+learnings.
 
 ### Replying to a finding
 
-Every inline finding ends with an invitation to reply. A reply under it needs
-no mention: the reviewer reads it with the finding, the diff and the lines
-around the thread, and either resolves the thread with a short reason or says
-what would settle it. A reply that only asserts, or that asks it to approve,
-leaves the thread open. A finding it resolved this way is not posted again on
-later pushes; a thread someone resolved by hand can come back if the code still
-shows the problem.
+Inline findings invite direct replies without a mention. nitpick reads the reply against
+the diff and thread context, then either resolves the thread with a reason or explains
+what remains unresolved. Resolved findings are not re-posted on later pushes.
 
-Replies pass through the same gates as a mention: `review.respond.from` and
-`max_per_pull_request`. To start a run on a reply, the workflow's `if:` also
-accepts any comment with `in_reply_to_id` from an account that is not a bot;
-the run stops before spending any model credit when the thread was not started
-by the reviewer. A runner still starts for each such reply, because an `if:`
-expression cannot see who began the thread, so a busy pull request costs a
-short run per reply. `review.respond.replies: false` makes `nitpick respond`
-ignore replies and drops the invitation from new comments; removing the
-`in_reply_to_id` clause from the `if:` stops the runner starting for them.
+Authority rules:
+
+- Replies obey `review.respond.from` and `review.respond.max_per_pull_request`.
+- By default, only a CODEOWNERS owner (read from the base branch) or the PR author may
+  close a finding. Team owners require a token with `read:org`.
+- Repositories without matching CODEOWNERS rules fall back to `review.respond.from`.
+- Set `review.respond.dismiss.authority: association` to allow any admitted
+  collaborator, `review.respond.dismiss.allow_author: false` to prevent authors from
+  closing findings on their own PR, and `review.respond.replies: false` to disable reply
+  handling.
+
+### Ending a series of reviews
+
+Both keys are read from the base branch so a PR cannot relax its own stopping policy. On
+local working trees, `max_rounds` is ignored and `stop_at` evaluates the current run
+alone.
+
+- `review.max_rounds` (`max-rounds` input, `-max-rounds` flag) stops after N completed
+  reviews on a PR. Later runs skip model calls, list open threads, set `result: limit`,
+  and exit `3`. Failed runs, `fast-review`, and `improve` do not count.
+- `review.stop_at` (`stop-at` input, `-stop-at` flag) sets `result: settled` and exits
+  `0` when no finding at or above that severity remains open.
 
 ### Superseded comments
 
-On a later review, an earlier inline comment whose file was rechecked and
-whose finding did not recur is resolved with a reply
-saying so, and the walkthrough counts them. `review.resolve_superseded:
-false` leaves threads for a person to close.
+When a follow-up push fixes an earlier inline finding and rechecking confirms it no
+longer occurs, nitpick resolves the thread automatically. Set
+`review.resolve_superseded: false` to leave threads open for manual resolution.
 
 ### Skipping a pull request
 
-`skip-drafts: true` leaves drafts alone until
-they are marked ready. A pull request that should never be reviewed says
-so with `[skip review]` (or `[skip nitpick]`) in its title, its body, or
-its head commit's message; the run reports `result: skipped`, posts
-nothing, and the job summary says which marker it found. The phrases are
-`review.skip_markers` in `.nitpick.yaml`, so a repository can choose its
-own.
+- `skip-drafts: true` skips draft PRs until marked ready.
+- Including `[skip review]` or `[skip nitpick]` (configurable via `review.skip_markers`)
+  in the PR title, body, or head commit message sets `result: skipped` and posts
+  nothing.
 
 ### Posting as your own GitHub App
 
-With the job token the review is posted by `github-actions[bot]`. A GitHub App
-has its own identity and repository permissions. Create and install an App with
-Contents read, Metadata read, and Pull requests read and write; it does not need
-a webhook. Save its **installation ID** and private key as repository secrets.
-
-The Action can mint and refresh its own installation tokens. This avoids handing
-it a one-hour static token, which can expire before a long review publishes:
+Using the default `GITHUB_TOKEN` posts as `github-actions[bot]`.
+To post under a dedicated GitHub App with auto-refreshing tokens (avoiding 1-hour expiry
+on long runs), create an App with **Contents: read**, **Metadata: read**, and **Pull
+requests: read & write**.
 
 ```yaml
-      - uses: jdziat/open-nitpick@v1
+      - uses: nitpick-oss/nitpick@v3
         env:
           NITPICK_APP_ID: ${{ vars.NITPICK_APP_ID }}
         with:
@@ -155,198 +163,402 @@ it a one-hour static token, which can expire before a long review publishes:
           api-key: ${{ secrets.OPENROUTER_API_KEY }}
 ```
 
-Set `NITPICK_APP_ID` and `NITPICK_APP_SLUG` as repository variables and both App
-inputs as secrets. The current action reads `NITPICK_APP_ID` to enable its
-refreshable App credentials, and the example builds `bot-login` from
-`NITPICK_APP_SLUG`. `bot-login` must be the App slug followed by `[bot]`, and lets
-the reviewer recognize its own earlier work. Use the default `github-token`
-instead when an App identity is not needed. The job’s `permissions` still
-control the default token; the App token uses the App’s installation permissions.
+`bot-login` must match `<app-slug>[bot]` so nitpick recognizes its own prior reviews for
+incremental reuse.
 
 ### Inputs
 
-Every input the Action takes, with its default. The examples above set the
-ones most runs need; the rest are here because reading `action.yml` should not
-be the way to find out that the configuration file can live somewhere other
-than the repository root.
-
-| input | default | what it does |
+| Input | Default | Description |
 |---|---|---|
-| `bot-login` | `github-actions[bot]` | account whose earlier reviews may be reused; use `<app-slug>[bot]` with App credentials |
-| `github-token` | `${{ github.token }}` | reads the pull request and publishes the review. Needs `pull-requests: write`; fork tokens cannot publish |
-| `app-installation-id` | none | GitHub App installation ID. With `app-private-key` and `NITPICK_APP_ID` in the calling step environment, mints replacement tokens before expiry during a long run |
-| `app-private-key` | none | GitHub App private key. Set only with `app-installation-id`, as a secret |
-| `config` | `.nitpick.yaml` | configuration path relative to the workspace |
-| `provider` | config | overrides `models.default.provider`; `nitpick providers` lists providers |
-| `model` | config | overrides `models.default.model` |
-| `api-key` | none | provider key; pass a secret, never a literal |
-| `fail-on` | `review.fail_on` | lowest severity that fails: `nit`, `info`, `warning`, `error`, `critical`, or `none` |
-| `instruction` | none | one extra instruction for this run |
-| `pr-number` | triggering pull request | set for `workflow_dispatch` and comment events |
-| `dry-run` | `false` | writes to log and job summary without publishing |
-| `skip-drafts` | `false` | skips draft pull requests |
-| `allow-degraded-triage` | `false` | when only triage failed, publishes the findings, applies `fail-on` and reports `result: degraded` instead of exiting 2 |
-| `version` | `latest` | release tag or `latest`; falls back to building the Action checkout when its release is unavailable |
-| `analyzers` | empty | catalog names to install, comma separated; `auto` selects ones for changed languages; empty uses runner tools |
-| `command` | `review` | `review`, `fast-review`, or `respond` |
-| `args` | none | flags passed to `review` and `fast-review` |
+| `bot-login` | `github-actions[bot]` | Account whose prior reviews may be reused (`<app-slug>[bot]` for Apps). |
+| `github-token` | `${{ github.token }}` | Token for reading PRs and publishing reviews (`pull-requests: write`). |
+| `app-installation-id` | none | GitHub App installation ID (pair with `app-private-key` and `NITPICK_APP_ID`). |
+| `app-private-key` | none | GitHub App private key secret. |
+| `config` | `.nitpick.yaml` | Config file path relative to the workspace. |
+| `provider` | config | Overrides `models.default.provider`. |
+| `model` | config | Overrides `models.default.model`. |
+| `api-key` | none | Provider API key secret. |
+| `fail-on` | `review.fail_on` | Minimum failing severity: `nit`, `info`, `warning`, `error`, `critical`, or `none`. |
+| `max-rounds` | `review.max_rounds` | Maximum completed review rounds per PR before exiting `3` (`result: limit`). |
+| `stop-at` | `review.stop_at` | Settles (`result: settled`, exit `0`) when nothing at or above this severity remains. |
+| `instruction` | none | Extra one-off review instruction for this run. |
+| `pr-number` | triggering PR | Required on `workflow_dispatch` and comment events. |
+| `dry-run` | `false` | Print to logs and job summary without publishing PR comments. |
+| `skip-drafts` | `false` | Skip draft pull requests. |
+| `allow-degraded-triage` | `false` | Publish findings with `result: degraded` when only triage or critique failed. |
+| `merge-risk` | `true` | Include a 0–100 merge risk score, visual risk gauge graphic, and **Risk Details** breakdown in the PR review summary and job summary. |
+| `version` | `latest` | Release tag to install (falls back to building from Action checkout if unavailable). |
+| `analyzers` | empty | Comma-separated analyzer names or `auto` to install tools for changed languages. |
+| `command` | `review` | `review`, `fast-review`, `deep-review`, `respond`, or `autofix`. |
+| `args` | none | Extra CLI flags passed to `review`, `fast-review`, or `deep-review`. |
+| `server-url` | none | Unified `nitpick-server` base URL for notary, insights, and (with `gateway: true`) the LLM gateway. Overridden by component-specific `*-url` inputs. |
+| `oidc-audience` | none | Unified GitHub Actions OIDC audience for keyless auth to notary, insights, and gateway (needs `permissions: id-token: write`). Overridden by `*-oidc-audience` inputs; static tokens take precedence when set. |
+| `gateway` | `false` | Set `true` to route model calls through `nitpick-server`'s LLM gateway so the repository needs no `api-key` secret. Applies to `review`, `fast-review`, `deep-review`, `respond`, and `autofix`. |
+| `gateway-url` | `server-url` | Explicit `nitpick-server` URL for the LLM gateway (defaults to `server-url` when `gateway: true`). |
+| `gateway-token` | none | Static gateway token secret (alternative to `oidc-audience` / `gateway-oidc-audience`). |
+| `gateway-oidc-audience` | `oidc-audience` | OIDC audience for keyless LLM gateway auth only (needs `permissions: id-token: write`). |
+| `notary-url` | `server-url` | Notary server URL for replay and attestation (`review`, `fast-review`, `deep-review`). |
+| `notary-token` | none | Notary token secret (alternative to `notary-oidc-audience` / `oidc-audience`). |
+| `notary-oidc-audience` | `oidc-audience` | OIDC audience for keyless notary auth (needs `permissions: id-token: write`). |
+| `require-notary` | `false` | Mark reviews `UNOFFICIAL` and withhold posting unless recorded by a notary. |
+| `fresh` | `false` | Clear existing notary record for these inputs and re-run models. |
+| `clear-by` | token name | Actor recorded in notary history when `fresh: true` clears a record. |
+| `insights-url` | `server-url` | `nitpick-server` URL for reporting review findings and spend. |
+| `insights-token` | none | Write token secret for insights (alternative to `insights-oidc-audience` / `oidc-audience`). |
+| `insights-oidc-audience` | `oidc-audience` | OIDC audience for keyless insights auth (needs `permissions: id-token: write`). |
+| `insights-repo` | PR repository | Repository identifier reported to insights. |
+| `observability-exporter` | none | `otlp` or `langfuse`. |
+| `observability-endpoint` | none | Collector base URL for `otlp` (posts to `<endpoint>/v1/traces`). |
+| `observability-headers` | none | `key=value,key=value` OTLP header secret. |
+| `langfuse-host` | `https://cloud.langfuse.com` | Langfuse base URL. |
+| `langfuse-public-key`, `langfuse-secret-key` | none | Langfuse API credentials. |
+| `observability-capture-content` | `true` | Set `false` to export metadata only (no diffs or prompts). |
+| `observability-sample-ratio` | `1` | Fraction of runs exported (`0` to `1`). |
+| `observability-service-name` | `nitpick` | Value for OpenTelemetry `service.name`. |
 
-### What a run does
+### Zero-secret GitHub Actions OIDC (recommended)
 
-The release binary for the runner is downloaded and its
-checksum verified; when no release matches `version`, or the repository is a
-private copy whose releases cannot be fetched, the binary is built from the
-Action's own checkout. The pull request is reviewed and the review is posted as
-one GitHub review with inline comments. The same review (walkthrough,
-findings table, analyzer roster) is written to the job summary, and the
-step sets outputs a later step can read:
+Connect a repository to a [nitpick server](server.md) with **zero repository secrets**.
+GitHub Actions mints a short-lived RS256 identity token for each job, and
+`nitpick-server` verifies it per component for the **LLM gateway**, **notary**,
+and **insights**:
 
-| output | value |
+```yaml
+name: Review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: nitpick-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: nitpick-oss/nitpick@v3
+        with:
+          server-url: https://np.example.com
+          oidc-audience: np.example.com
+          gateway: true
+          fail-on: none
+          skip-drafts: true
+```
+
+On the server side, grant each component explicitly in `server.yaml` (or via
+`-oidc-audience` / `-oidc-allow` flags or Helm `oidc.*` values; see
+[GitHub Actions OIDC](server.md#github-actions-oidc-keyless-ci)):
+
+```yaml
+oidc:
+  audience: np.example.com
+  allow:
+    - "notary:authoritative:repo:acme/app:ref:refs/heads/main"
+    - "notary:provisional:repo:acme/app:*"
+    - "insights:write:repo:acme/app:*"
+    - "gateway:use:repo:acme/app:*"
+```
+
+1. **Generate the workflow automatically**: run
+   `nitpick login workflow -oidc-audience np.example.com -gateway` in a repo to
+   write `.github/workflows/nitpick.yml` and print the matching server rules.
+2. **Check immutable subject claims**: if your repository or organization uses
+   immutable numeric subject IDs, match the prefix shown by:
+   ```bash
+   gh api repos/acme/app/actions/oidc/customization/sub
+   ```
+3. **Validate in CI**: run `nitpick doctor -gateway https://np.example.com -gateway-oidc-audience np.example.com -probe`
+   in a workflow step to confirm `/healthz`, OIDC token minting, gateway spend
+   standing, allowed models, and a 1-token live completion.
+4. **Fork pull requests**: on `pull_request` events from forks, GitHub
+   withholds repository secrets and restricts `id-token: write`. The Action
+   logs a notice and skips server credentials automatically rather than failing
+   on a missing credential.
+
+### The notary, insights and traces
+
+You can also mix OIDC with static tokens or configure individual components
+separately (`notary-url`, `insights-url`, `gateway-url`) alongside OpenTelemetry
+or Langfuse trace export:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+steps:
+  - uses: actions/checkout@v4
+  - uses: nitpick-oss/nitpick@v3
+    with:
+      server-url: https://np.example.com
+      oidc-audience: np.example.com
+      gateway: true
+      observability-exporter: langfuse
+      langfuse-public-key: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      langfuse-secret-key: ${{ secrets.LANGFUSE_SECRET_KEY }}
+```
+
+- [Notary](notary.md) replays recorded reviews keyed by resolved config and diff. Use
+  `fresh: true` only on manual re-runs.
+- [Insights](insights.md) records findings, latency, and model spend. Reporting errors
+  warn without failing the review.
+- [Model gateway](server.md#model-gateway) centralizes provider keys and spend caps;
+  `gateway: true` works with `review`, `fast-review`, `deep-review`, `respond`, and
+  `autofix`.
+- [Observability](observability.md) exports spans to OTLP or Langfuse. Set
+  `observability-capture-content: false` to omit prompt and diff text.
+
+Notary, insights, and observability inputs apply to `review`, `fast-review`, and
+`deep-review`. On forked PRs without secrets, missing credentials log a notice and
+continue without those components. Generate a ready-made workflow after signing in
+with `nitpick login workflow` (see [`login`](reference/cli.md#login)).
+
+### Outputs and exit codes
+
+Every run writes the summary, findings table, and analyzer roster to the GitHub job
+summary and sets step outputs.
+
+| Output | Value |
 |---|---|
-| `result` | `clean`, `findings`, `skipped`, `degraded` or `error`. A completeness failure is `error`, not a clean review; `degraded` appears only with `allow-degraded-triage`. |
-| `findings` | number of findings published |
-| `practice_findings` | practice-report findings, including advisory findings and accepted exceptions; may overlap inline findings |
-| `practice_blocking` | engineering-policy violations without an accepted exception or unresolved uncertainty |
-| `critical`, `error`, `warning` | findings at each severity |
-| `files` | files reviewed |
-| `withheld` | findings not republished because an earlier review already posted them |
-| `complete` | whether the selected policy’s required assessment completed |
-| `failed_stages` | comma-separated model stages that did not complete; empty when none did |
+| `result` | `clean`, `findings`, `settled`, `limit`, `skipped`, `degraded`, or `error`. |
+| `round` | Current review round (set when `max-rounds` or `stop-at` is active). |
+| `findings` | Total findings published. |
+| `practice_findings` | Engineering-practice findings (including advisories and exceptions). |
+| `practice_blocking` | Blocking practice violations without an accepted exception. |
+| `critical`, `error`, `warning` | Finding counts per severity. |
+| `files` | Number of files reviewed. |
+| `withheld` | Findings suppressed because an earlier review already posted them. |
+| `complete` | `true` when all required stages finished. |
+| `failed_stages` | Comma-separated failed model stages (empty on complete runs). |
+| `merge_risk_score` | Deterministic 0–100 merge risk score (empty when skipped). |
+| `merge_risk_level` | Merge risk tier: `low`, `moderate`, `high`, `critical`, `incomplete`, or `unknown`. |
 
-
-Exit codes: `0` clean, `1` findings at or above `fail_on`, `2` the review could
-not run. CI can tell "this change has problems" apart from "the reviewer
-broke", and `result` says which without parsing the log.
+Exit codes are `0` for clean or settled, `1` for findings at or above `fail-on`, `2` for
+reviewer or strict analyzer failure, and `3` when the round limit is reached.
 
 ### Analyzers on the runner
 
-A stock runner has none of the deterministic
-analyzers installed, so the roster says "not on PATH" for every one. Set
-`analyzers: auto` and the Action installs and caches, at whatever version each
-tool's own installer serves that day, the analyzers for the languages the
-change touches: golangci-lint for Go, ruff
-and pylint for Python, shellcheck, hadolint, yamllint, actionlint and zizmor,
-tflint and checkov, sqlfluff, rubocop and brakeman, cppcheck, biome, buf, and
-gitleaks always. A comma-separated list installs exactly those. The installs
-are not pinned: they run `go install ...@latest`, package-manager installs,
-"latest" release downloads, and for actionlint, tflint and dotenv-linter the
-vendor's install script fetched from its default branch, inside a job that
-holds the model key and a write-scoped `GITHUB_TOKEN`. That is the same
-exposure as any workflow that installs tools from upstream, and it is the
-reason the roster names the tool and version it ran; pin by preinstalling
-the tools you trust and listing them, or leave `analyzers` unset. This is what
-the hosted reviewers do implicitly; here it is a line in the workflow.
+Stock GitHub runners do not ship with most static analyzers.
+Set `analyzers: auto` to install and cache analyzers matching the changed languages, or
+pass an explicit comma-separated list.
+Auto-installed tools cover Go (`golangci-lint`), Python (`ruff`, `pylint`), shell,
+Dockerfiles, YAML, GitHub Actions, Terraform, SQL, Ruby, C/C++, JS/TS (`biome`),
+Protobuf (`buf`), and `gitleaks`.
 
-### Try it first
+Because `analyzers: auto` fetches upstream latest releases inside the runner, teams
+requiring strict supply-chain pinning should preinstall pinned binaries in a workflow
+step or runner image and leave `analyzers` unset.
 
-`dry-run: true` prints the review to the log and the job
-summary and posts nothing. `nitpick explain-config` shows the resolved configuration for a path without running a model.
+### Events and forks
 
-### Events
-
-On `pull_request` the pull request is found from the environment.
-On `workflow_dispatch` or `issue_comment`, set `pr-number`. On `push` there is
-no pull request: the pushed range is reviewed and printed to the log and the
-summary, nothing is posted, and `fail-on` still gates the job; `fetch-depth: 0`
-is required so the range is in the checkout. Any other event fails with a
-message rather than reviewing an empty tree.
-
-### Forks
-
-On a public repository a `pull_request` from a fork is not
-reviewed at all. GitHub withholds every secret except `GITHUB_TOKEN` from such
-a run, so the `api-key` input arrives empty and the run exits 2 with "API key
-is required". It gets as far as parsing the diff first, which is why the log
-shows the files it read and then a credential error rather than a diff error.
-
-A related rule, not the same one, is why the workflow in this repository skips
-`dependabot[bot]`: those runs read from a separate Dependabot secret store, so
-they start with no model credential and fail the same way.
-
-Where a key *is* present, on a private repository or a self-hosted setup that
-supplies one, the remaining limit is the token: `GITHUB_TOKEN` is read-only on
-a fork run, so the review cannot be posted. It is not lost there. The run
-prints it to the log, writes it to the job summary, gates on it, and emits a
-warning annotation saying why it was not posted.
-
-Do **not** switch to `pull_request_target` to get either of these back. That
-runs the workflow with your secrets against the fork's code, and this tool's
-own trust model is not a substitute for that mistake. There is no arrangement
-that reviews an untrusted fork with a credential the fork cannot reach, and
-saying so is more use than a workaround that leaks the key.
+- `pull_request` detects the PR automatically.
+- `workflow_dispatch` and `issue_comment` require passing `pr-number`.
+- `push` and `merge_group` review the commit range locally (requires `fetch-depth: 0`),
+  print to the job summary, and enforce `fail-on`.
+- Forked PRs withhold secrets on public repositories, so paid API calls cannot run.
+  Where a key is present on a private repo, GitHub's read-only `GITHUB_TOKEN` still
+  prevents posting comments, so nitpick writes findings to the job summary and enforces
+  `fail-on`. Do not switch to `pull_request_target` to expose secrets to untrusted fork
+  code.
 
 ### Incremental review
 
-A review reuses successful model requests from its latest published review when
-the prompts, code and related context, model settings, and resolved policy still
-match. Failed requests retry. New commits rerun affected batches; unchanged
-batches keep their results. Changing one file can invalidate its whole batch or
-another batch that includes it as context.
+Follow-up pushes reuse prior model responses whenever prompts, code, related context,
+model settings, and policy still match:
 
-A push is also scoped before batching: only the files that changed since the
-last reviewed head are read, widened to include any file still carrying an
-unresolved comment from an earlier run, so that comment can still be verified
-or closed. A file that neither changed nor carries a standing comment is left
-alone; its earlier findings still stand. Scoping falls back to the whole
-change whenever the comparison itself is unavailable: no earlier head, no
-provider that can answer it, or a force push that made the earlier head
-unreachable.
-
-Analyzers, triage, validation, and approval run again over the combined results.
-Earlier findings still count, and unresolved threads still prevent approval.
-The summary reports how many model requests were reused. `review.incremental:
-false` disables reuse; `nitpick review -full` and `@open-nitpick restart-review`
-bypass it for one run.
-
-Progress is stored in the review on GitHub, so a new Actions runner can resume.
-Legacy reviews without these records start fresh. Records are bounded to fit
-GitHub's review body limit; omitted results are reviewed again. A run that never
-publishes a review does not save new progress.
-
-How a finding is recognised as already posted: every comment carries a
-fingerprint of its path, class and title, and a review carries the revision it
-read. A finding matches an earlier comment when the fingerprints agree
-(which survives the line moving), or when the class and file agree and the line is
-within two of where the forge now shows the earlier comment, which survives a
-rewording. Deleting the bot's comment is how a reviewer says "do not post this
-again"; it will not come back.
+- Scoping inspects only files modified since the last reviewed head plus files carrying
+  unresolved review threads.
+- Force pushes or missing base history fall back automatically to a full PR review.
+- Findings are deduplicated across pushes by fingerprint (path, class, title) or same
+  path/class within two lines. Deleting a bot comment prevents that finding from
+  reappearing.
+- Progress is stored in the GitHub review metadata. Disable with `review.incremental:
+  false`, or bypass once with `nitpick review -full` / `@nitpick-review restart-review`.
 
 ### Pinning
 
-`@v1` follows the latest 1.x release of the Action; the binary it
-installs follows `version`, which defaults to the latest release. Pin both to
-a tag for a build that never changes under you. GitHub Enterprise Server is
-supported: the API URL comes from the runner; releases are fetched from
-github.com.
+`@v3` tracks the latest 3.x Action release; `version` defaults to the latest CLI binary.
+Pin both to an exact tag (or commit SHA for the Action) for reproducible CI runs. GitHub
+Enterprise Server is supported automatically via the runner's API URL.
 
-A pinned binary and a `.nitpick.yaml` written for a newer one is the mismatch
-worth knowing about: a key the pinned build does not have fails the run before
-the diff is read. Set `NITPICK_IGNORE_UNKNOWN_KEYS=1` on that workflow to
-ignore those keys and continue; see
-[A key this nitpick does not have](configuration.md#a-key-this-nitpick-does-not-have).
+If a pinned CLI encounters YAML keys added in a newer version, set
+`NITPICK_IGNORE_UNKNOWN_KEYS=1` (see [Keys this version does not
+recognise](configuration.md#keys-this-version-does-not-recognise)).
 
+## Fixing findings automatically
+
+!!! warning "Beta"
+    `nitpick autofix` writes commits and opens draft pull requests automatically.
+Validate first with `nitpick autofix -dry-run` and a low `max_findings` cap.
+
+While `@nitpick-review fix` applies a single finding on request, `nitpick autofix`
+applies policy-selected findings into a draft pull request targeting the PR branch.
+It is off by default.
+Enabling it requires both the repository variable `NITPICK_AUTOFIX=true` and
+`review.autofix.enabled: true` on the base branch.
+
+```yaml
+review:
+  autofix:
+    enabled: true
+    min_severity: error
+    classes: [correctness, security]
+    max_findings: 5
+    use_model: false
+    require_checks: true
+    denied_paths: [internal/billing, "*.sql"]
+    fix_partial: false
+```
+
+### How an autofix pass works
+
+1. Select picks up to `max_findings` at or above `min_severity` in allowed `classes`,
+   ordered most severe first. Findings marked `Not settled`, doubtful validations, or
+   partial-evidence confirmations (unless `fix_partial: true`) are skipped.
+2. Apply suggestions writes commit-ready suggestion blocks bottom-up without invoking a
+   model.
+3. Model fix asks `models.fix` for findings without inline suggestions when `use_model:
+   true`.
+4. Verify runs `execution.checks` in the sandbox (up to `max_attempts` retries) when
+   `require_checks: true`. See [Selected execution
+   evidence](guide/execution-evidence.md).
+5. Open draft PR creates `nitpick/fix/<pr>-<key>` targeting the PR branch and records
+   fixed fingerprints in a PR comment so deleted branches are not recreated.
+
+Hard safety guards cannot be disabled. Autofix never runs on forks, closed PRs, or its
+own fix PRs. It never edits `.github/`, `.nitpick.yaml`, lockfiles, or credential paths,
+never creates new files, and enforces `max_files`, `max_changed_lines`, and `gofmt`
+validity on Go files.
+
+The execution sandbox supports repositories up to 1,024 filesystem entries. On larger
+repositories, set `require_checks: false` and rely on the draft PR's normal CI
+workflows.
+
+### Multi-role agentic autofix
+
+Enable `use_model: true` and `agentic: true` to split non-suggestion fixes across
+isolated roles.
+
+```yaml
+models:
+  fix: { provider: openrouter, model: vendor/implementer }
+  fix_review: { provider: openrouter, model: vendor/reviewer }
+  fix_critic: { provider: openrouter, model: vendor/critic }
+review:
+  autofix:
+    use_model: true
+    agentic: true
+    agent_rounds: 2
+    agent_turns: 8
+    add_tests: true
+```
+
+1. The reviewer inspects the repo, checks each finding (`confirmed`, `refuted`, or
+   `uncertain`), and writes a behavioral contract from callers and tests.
+2. The implementer edits code to satisfy the contract and may append one regression test
+   to an existing test file.
+3. Write guards and `execution.checks` validate the resulting diff.
+4. The critic independently inspects the diff against the contract (ideally using a
+   distinct model in `fix_critic`) and accepts or rejects the proposal.
+
+!!! warning "What this does not show"
+    Passing checks confirm existing tests pass, not that a fix is complete. Always read
+the generated diff before merging.
+
+## GitLab CI
+
+`nitpick review` auto-detects GitLab Merge Request pipelines via `CI_PROJECT_PATH`,
+`CI_MERGE_REQUEST_IID`, `CI_MERGE_REQUEST_DIFF_BASE_SHA`, `CI_COMMIT_SHA`, and
+`CI_API_V4_URL` (or pass `-vcs gitlab -owner group/subgroup -repo-name project -pr 42`).
+
+Provide a GitLab project or group access token with `api` scope in `NITPICK_GITLAB_TOKEN`
+(or `GITLAB_TOKEN`), plus `NITPICK_BOT_LOGIN` set to that token's bot username for
+incremental review reuse and sticky summaries:
+
+```yaml
+nitpick-review:
+  stage: test
+  image: golang:1.25
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - curl -fsSL https://nitpick-oss.github.io/nitpick/install.sh | sh
+    - nitpick review -skip-draft
+```
+
+Fork merge requests (`source_project_id != target_project_id`) follow the same untrusted
+policy rules as GitHub forks: `.nitpick.yaml` is always read from the target base commit.
+
+## Bitbucket Pipelines
+
+Use `vcs.NewBitbucket` (`NITPICK_BITBUCKET_TOKEN` or `NITPICK_BITBUCKET_USERNAME` +
+`NITPICK_BITBUCKET_APP_PASSWORD`) with `BITBUCKET_WORKSPACE`, `BITBUCKET_REPO_SLUG`,
+`BITBUCKET_PR_ID`, and `BITBUCKET_COMMIT`:
+
+```yaml
+pipelines:
+  pull-requests:
+    '**':
+      - step:
+          name: nitpick review
+          image: golang:1.25
+          script:
+            - curl -fsSL https://nitpick-oss.github.io/nitpick/install.sh | sh
+            - nitpick review -vcs bitbucket -owner "$BITBUCKET_WORKSPACE" -repo-name "$BITBUCKET_REPO_SLUG" -pr "$BITBUCKET_PR_ID"
+```
+
+## Azure Pipelines
+
+Use `vcs.NewAzureDevOps` with `SYSTEM_ACCESSTOKEN` (or `NITPICK_AZURE_DEVOPS_TOKEN`),
+`SYSTEM_TEAMFOUNDATIONCOLLECTIONURI`, `SYSTEM_TEAMPROJECT`, `BUILD_REPOSITORY_NAME`, and
+`SYSTEM_PULLREQUEST_PULLREQUESTID`:
+
+```yaml
+steps:
+  - script: |
+      curl -fsSL https://nitpick-oss.github.io/nitpick/install.sh | sh
+      nitpick review -vcs azuredevops -owner "$(System.TeamProject)" -repo-name "$(Build.Repository.Name)" -pr "$(System.PullRequest.PullRequestId)"
+    displayName: nitpick review
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+```
+
+## Pre-packed analyzer container image
+
+`ghcr.io/nitpick-oss/nitpick-ci` bundles the `nitpick` CLI with pinned static analyzers (`go`, `golangci-lint`, `ruff`, `yamllint`, `pylint`, `actionlint`, `gitleaks`, `osv-scanner`, `checkmake`, `hadolint`, `shellcheck`, `cppcheck`) for `linux/amd64` and `linux/arm64`. Use it directly in GitLab CI, Bitbucket Pipelines, Buildkite, Jenkins, or CircleCI without installing toolchains on each run:
+
+```bash
+docker run --rm \
+  -v "$PWD:/workspace" \
+  -e ANTHROPIC_API_KEY \
+  -e GITHUB_TOKEN \
+  ghcr.io/nitpick-oss/nitpick-ci:<version> \
+  review -repo /workspace -owner acme -repo-name widgets -pr 42
+```
 ## Any other CI
+
+Run the CLI directly in GitLab CI, Buildkite, Jenkins, or CircleCI with `GITHUB_TOKEN`
+exported.
 
 ```bash
 nitpick review -owner acme -repo-name widgets -pr 42
 ```
 
-with `GITHUB_TOKEN` in the environment. Inside GitHub Actions the repository and
-pull request number are detected automatically.
-
 ### Review identity and retries
 
-The Action's `bot-login` input identifies the account whose review history may
-be reused. For an App token, set it to the app slug followed by `[bot]`, as the
-App example above does with `${{ vars.NITPICK_APP_SLUG }}[bot]`. For the CLI,
-set `NITPICK_BOT_LOGIN`; personal tokens can leave it unset to resolve their
-authenticated user. A comment's HTML markers alone establish no identity.
-
-Only completed reviews carrying the completion marker can be reused. Legacy
-reviews and failed runs trigger a full review. While earlier findings remain,
-the files that carry them are rechecked alongside whatever changed; confirmed
-findings still affect `fail_on` even
-when their comments are not posted twice. Strict analyzer failures exit 2.
-
-On `merge_group`, the Action reviews the event's base/head SHAs as a local
-range. Both commits must be available in the checkout; use `fetch-depth: 0`.
+Set `NITPICK_BOT_LOGIN` (or the Action's `bot-login` input) to identify which account's
+prior reviews may be reused for incremental runs. Only completed reviews carrying the
+completion marker are reused; failed runs trigger a fresh pass. Confirmed standing
+findings continue to affect `fail_on` even when comments are deduplicated.
